@@ -218,18 +218,18 @@ function buildMoveTables() {
 }
 
 // ---------------------------------------------------------------- pruning tables (BFS)
-const pruneTwistSlice = new Uint8Array(2187 * 495).fill(255);
-const pruneFlipSlice = new Uint8Array(2048 * 495).fill(255);
-const pruneTwistFlip = new Uint8Array(2187 * 2048).fill(255);
-const pruneCornerSlice = new Uint8Array(40320 * 24).fill(255);
-const pruneUdEdgeSlice = new Uint8Array(40320 * 24).fill(255);
-const pruneCornerEdge3 = new Uint8Array(40320 * 336).fill(255);
-const pruneUdEdgeCorner3 = new Uint8Array(40320 * 336).fill(255);
+let pruneTwistSlice;
+let pruneFlipSlice;
+let pruneTwistFlip;
+let pruneCornerSlice;
+let pruneUdEdgeSlice;
+let pruneCornerEdge3;
+let pruneUdEdgeCorner3;
 const edge3Move = new Uint16Array(336 * 10);
 const corner3Move = new Uint16Array(336 * 10);
 // cornerMin[cp]: phase-2 distance lower bound from the corner permutation
 // alone (minimised over slice permutations); used as a cheap leaf filter.
-const cornerMin = new Uint8Array(40320);
+let cornerMin;
 // Partial coordinates: positions and order of cubies 0,1,2 among 8 positions
 // (C(8,3) * 3! = 336 states). Paired with a full permutation coordinate
 // they give strong phase-2 bounds at a fraction of a full pair table's cost.
@@ -272,27 +272,27 @@ function buildPartialMoves() {
 }
 
 function bfsPair(table, sizeA, sizeB, moveA, strideA, moveB, strideB, moveCount, startA, startB) {
-  // Single preallocated queue with head/tail indices; level boundaries are
-  // tail snapshots. moveA is pre-scaled by sizeB so each neighbour is one add.
+  // Parallel (a, b) queues so the inner loop never divides an index apart.
   const scaledA = new Uint32Array(moveA.length);
   for (let i = 0; i < moveA.length; i++) scaledA[i] = moveA[i] * sizeB;
-  const queue = new Uint32Array(table.length);
-  const start = startA * sizeB + startB;
-  table[start] = 0;
-  queue[0] = start;
+  const qa = new Uint32Array(table.length);
+  const qb = new Uint32Array(table.length);
+  table[startA * sizeB + startB] = 0;
+  qa[0] = startA; qb[0] = startB;
   let head = 0, tail = 1, levelEnd = 1, d = 0;
   while (head < tail) {
     const nd = d + 1;
     while (head < levelEnd) {
-      const idx = queue[head++];
-      const a = (idx / sizeB) | 0;
-      const b = idx - a * sizeB;
+      const a = qa[head], b = qb[head];
+      head++;
       const aBase = a * strideA, bBase = b * strideB;
       for (let mi = 0; mi < moveCount; mi++) {
         const nIdx = scaledA[aBase + mi] + moveB[bBase + mi];
         if (table[nIdx] === 255) {
           table[nIdx] = nd;
-          queue[tail++] = nIdx;
+          qa[tail] = moveA[aBase + mi];
+          qb[tail] = moveB[bBase + mi];
+          tail++;
         }
       }
     }
@@ -302,21 +302,21 @@ function bfsPair(table, sizeA, sizeB, moveA, strideA, moveB, strideB, moveCount,
 }
 const cornerMove2 = new Uint16Array(40320 * 10); // cornerMove restricted to phase-2 moves
 function buildPruningTables() {
-  for (let cIdx = 0; cIdx < 40320; cIdx++) for (let mi = 0; mi < 10; mi++) cornerMove2[cIdx * 10 + mi] = cornerMove[cIdx * 18 + PHASE2_MOVES[mi]];
   bfsPair(pruneTwistSlice, 2187, 495, twistMove, 18, sliceMove, 18, 18, 0, SLICE_GOAL);
   bfsPair(pruneFlipSlice, 2048, 495, flipMove, 18, sliceMove, 18, 18, 0, SLICE_GOAL);
   bfsPair(pruneTwistFlip, 2187, 2048, twistMove, 18, flipMove, 18, 18, 0, 0);
   bfsPair(pruneCornerSlice, 40320, 24, cornerMove2, 10, slicePermMove, 10, 10, 0, 0);
-  buildPartialMoves();
   bfsPair(pruneCornerEdge3, 40320, 336, cornerMove2, 10, edge3Move, 10, 10, 0, 0);
   bfsPair(pruneUdEdgeSlice, 40320, 24, udEdgeMove, 10, slicePermMove, 10, 10, 0, 0);
   bfsPair(pruneUdEdgeCorner3, 40320, 336, udEdgeMove, 10, corner3Move, 10, 10, 0, 0);
   // cornerMin[cp]: strongest per-corner-perm phase-2 bound available without
   // knowing the rest of the state: max of the mins over the paired coords.
+  const pcs = pruneCornerSlice, pce = pruneCornerEdge3;
   for (let cp = 0; cp < 40320; cp++) {
     let mnS = 255, mnE = 255;
-    for (let sp = 0; sp < 24; sp++) { const v = pruneCornerSlice[cp * 24 + sp]; if (v < mnS) mnS = v; }
-    for (let e3 = 0; e3 < 336; e3++) { const v = pruneCornerEdge3[cp * 336 + e3]; if (v < mnE) mnE = v; }
+    const bS = cp * 24, bE = cp * 336;
+    for (let sp = 0; sp < 24; sp++) { const v = pcs[bS + sp]; if (v < mnS) mnS = v; }
+    for (let e3 = 0; e3 < 336; e3++) { const v = pce[bE + e3]; if (v < mnE) mnE = v; }
     cornerMin[cp] = mnS > mnE ? mnS : mnE;
   }
 }
@@ -325,7 +325,7 @@ function buildPruningTables() {
 // cornerReach[cp*17+r]: min cornerMin over corner perms reachable from cp
 // in at most r moves (any of the 18). Lower-bounds the phase-2 distance of
 // any G1 leaf reachable within r more phase-1 moves.
-const cornerReach = new Uint8Array(40320 * 17);
+let cornerReach;
 function buildCornerReach() {
   for (let cp = 0; cp < 40320; cp++) cornerReach[cp * 17] = cornerMin[cp];
   for (let r = 1; r <= 16; r++) {
@@ -348,8 +348,8 @@ function buildCornerReach() {
 // cornerReach: e5Reach[e5*17+r] lower-bounds the phase-2 distance of any
 // G1 leaf reachable within r more phase-1 moves, from the edge side.
 const E5_STATES = 95040;
-const e5Move = new Uint32Array(E5_STATES * 18);
-const e5Reach = new Uint8Array(E5_STATES * 17);
+let e5Move;
+let e5Reach;
 function e5OfEp(ep) {
   let comb = 0, k = 0;
   const order = [];
@@ -419,6 +419,98 @@ function buildEdge5() {
     }
   }
 }
+
+// Joint corner-3 / edge-3-wide reach bound. c3 tracks corners 0,1,2 among
+// the 8 corner positions (336 states); e3w tracks edges 0,1,2 among all 12
+// edge positions (1320 states). Both are closed under all 18 moves. The
+// BFS distance in the projected phase-2 graph lower-bounds the phase-2
+// distance of any full state projecting to the pair, and
+// jointReach[j*17+r] minimises it over pairs reachable within r moves.
+// Unlike cornerReach/e5Reach (independent minima), the joint table keeps
+// the corner/edge correlation, so it can exceed both.
+const E3W_STATES = 1320;
+let c3Move18;
+let e3wMove;
+let jointReach;
+function e3wOfEp(ep) {
+  let comb = 0, k = 0;
+  const order = [];
+  for (let i = 0; i < 12; i++) if (ep[i] < 3) { comb += BINOM[i][k + 1]; order.push(ep[i]); k++; }
+  return comb * 6 + permRank(order);
+}
+function buildJointReach() {
+  for (let r = 0; r < 336; r++) {
+    const cp = partialDecode3(r);
+    for (let m = 0; m < 18; m++) {
+      const mv = MOVE[m];
+      const ncp = new Array(8);
+      for (let to = 0; to < 8; to++) ncp[to] = cp[mv.cp[to]];
+      c3Move18[r * 18 + m] = partialRank3(ncp);
+    }
+  }
+  for (let s = 0; s < E3W_STATES; s++) {
+    const combRank = Math.floor(s / 6);
+    const perm = permDecode(s % 6, 3);
+    const pos = new Array(3);
+    let x = combRank;
+    for (let k = 3; k >= 1; k--) { let p = k - 1; while (BINOM[p + 1][k] <= x) p++; pos[k - 1] = p; x -= BINOM[p][k]; }
+    const ep = new Array(12);
+    let fill = 3;
+    for (let i = 0; i < 12; i++) {
+      const pi = pos.indexOf(i);
+      ep[i] = pi >= 0 ? perm[pi] : fill++;
+    }
+    for (let m = 0; m < 18; m++) {
+      const mv = MOVE[m];
+      const nep = new Array(12);
+      for (let to = 0; to < 12; to++) nep[to] = ep[mv.ep[to]];
+      e3wMove[s * 18 + m] = e3wOfEp(nep);
+    }
+  }
+  const dist = new Uint8Array(336 * E3W_STATES).fill(255);
+  const qa = new Uint32Array(dist.length), qb = new Uint32Array(dist.length);
+  dist[0] = 0;
+  qa[0] = 0; qb[0] = 0;
+  let head = 0, tail = 1, levelEnd = 1, d = 0;
+  const c3m2 = new Uint16Array(336 * 10), e3wm2 = new Uint16Array(E3W_STATES * 10);
+  for (let r = 0; r < 336; r++) for (let mi = 0; mi < 10; mi++) c3m2[r * 10 + mi] = c3Move18[r * 18 + PHASE2_MOVES[mi]];
+  for (let s = 0; s < E3W_STATES; s++) for (let mi = 0; mi < 10; mi++) e3wm2[s * 10 + mi] = e3wMove[s * 18 + PHASE2_MOVES[mi]];
+  while (head < tail) {
+    const nd = d + 1;
+    while (head < levelEnd) {
+      const a = qa[head], b = qb[head];
+      head++;
+      const aB = a * 10, bB = b * 10;
+      for (let mi = 0; mi < 10; mi++) {
+        const na = c3m2[aB + mi], nb = e3wm2[bB + mi];
+        const nIdx = na * E3W_STATES + nb;
+        if (dist[nIdx] === 255) { dist[nIdx] = nd; qa[tail] = na; qb[tail] = nb; tail++; }
+      }
+    }
+    levelEnd = tail;
+    d = nd;
+  }
+  const J = 336 * E3W_STATES;
+  for (let j = 0; j < J; j++) jointReach[j * 17] = dist[j];
+  for (let r = 1; r <= 16; r++) {
+    for (let a = 0; a < 336; a++) {
+      const aB = a * 18;
+      for (let b = 0; b < E3W_STATES; b++) {
+        const j = a * E3W_STATES + b;
+        let mn = jointReach[j * 17 + r - 1];
+        if (mn > 0) {
+          const bB = b * 18;
+          for (let m = 0; m < 18; m++) {
+            const v = jointReach[(c3Move18[aB + m] * E3W_STATES + e3wMove[bB + m]) * 17 + r - 1];
+            if (v < mn) { mn = v; if (mn === 0) break; }
+          }
+        }
+        jointReach[j * 17 + r] = mn;
+      }
+    }
+  }
+}
+
 // Exact phase-1 distances: BFS from the G1 goal in (twist, flip, slice)
 // space to depth 8 (~103M states, 8.6M symmetry orbits). The pair pruning
 // tables underestimate the true distance by 1-4 at mid-depths; exact
@@ -431,8 +523,8 @@ const EH_DEPTH = 8;
 const EH_APPLY = 8;
 const EH_CAP = 1 << 24;
 const EH_MASK = EH_CAP - 1;
-const ehKeys = new Uint32Array(EH_CAP);
-const ehDist = new Uint8Array(EH_CAP);
+let ehKeys;
+let ehDist;
 const twistConj = new Uint16Array(2187 * 16);
 const flipConj = new Uint16Array(2048 * 16);
 const flipCorr = new Uint16Array(495 * 16);
@@ -635,10 +727,10 @@ function phase1First(tw, fl, sl, limit) {
 const P2_CAP = 1 << 23;
 const P2_MASK = P2_CAP - 1;
 const P2_DEPTH = 8;
-const p2Keys = new Float64Array(P2_CAP).fill(-1);
-const p2Parent = new Uint32Array(P2_CAP); // parent slot index (root: itself)
-const p2Move = new Uint8Array(P2_CAP);
-const p2Dist = new Uint8Array(P2_CAP);
+let p2Keys;
+let p2Parent; // parent slot index (root: itself)
+let p2Move;
+let p2Dist;
 let p2Count = 0;
 
 function p2Hash(key) {
@@ -646,8 +738,18 @@ function p2Hash(key) {
   h ^= Math.imul(Math.floor(key / 4294967296) + 1, 40503);
   return (h >>> 0) & P2_MASK;
 }
+let p2Keys32V = null, p2TagV = null;
 function p2Find(key) {
   let i = p2Hash(key);
+  if (p2TagV) {
+    const lo = key % 4294967296, hi = Math.floor(key / 4294967296);
+    while (true) {
+      const t = p2TagV[i];
+      if (t === 0xFF) return -1;
+      if (p2Keys32V[i] === lo && (t >> 4) === hi) return i;
+      i = (i + 1) & P2_MASK;
+    }
+  }
   while (true) {
     const k = p2Keys[i];
     if (k === key) return i;
@@ -690,7 +792,7 @@ function invMove(m) { return faceOf(m) * 3 + [2, 1, 0][m % 3]; }
 function p2Path(key) {
   const moves = [];
   let i = p2Find(key);
-  while (p2Keys[i] !== 0) {
+  while (p2Parent[i] !== i) {
     moves.push(invMove(PHASE2_MOVES[p2Move[i]]));
     i = p2Parent[i];
   }
@@ -968,11 +1070,12 @@ function rotateString(s, rotation) {
   for (let i = 0; i < 54; i++) out[rotation.perm[i]] = FACES[rotation.colorMap[FACES.indexOf(s[i])]];
   return out.join('');
 }
-const POOL_B = 16500000;
-const POOL_C = 7500000;
-const POOL_E = 3700000;
-const POOL_D = 3700000;
-const POOL_F = 3700000;
+const POOL_B = 15000000;
+const POOL_C = 10000000;
+const POOL_E = 5000000;
+const POOL_D = 9000000;
+const POOL_F = 3000000;
+const POOL_G = 0;
 
 // Improvement loop: stream phase-1 solutions by increasing length and pair
 // each G1 leaf with a bounded phase-2 search that must beat the best total
@@ -1131,22 +1234,23 @@ function improve(cube, best, capLen = Infinity, maxPhase1 = MAX_PHASE1, levelCap
 // without re-exploring nodes. Used by the deep passes to screen variants
 // cheaply and then spend the pool only where leaf bounds look promising.
 function createLevelSearch(cube, best, L1) {
-  const obA = [], tbA = [], fbA = [], sbA = [], hbA = [], cbA = [], srtA = [], ebA = [], kbA = [];
+  const obA = [], tbA = [], fbA = [], sbA = [], hbA = [], cbA = [], srtA = [], ebA = [], kbA = [], c3A = [], e3wA = [];
   for (let d = 0; d <= L1; d++) {
     obA.push(new Int8Array(18)); tbA.push(new Int16Array(18)); fbA.push(new Int16Array(18));
     sbA.push(new Int16Array(18)); hbA.push(new Int8Array(18)); cbA.push(new Uint16Array(18)); srtA.push(new Int8Array(18));
-    ebA.push(new Int32Array(18)); kbA.push(new Int16Array(18));
+    ebA.push(new Int32Array(18)); kbA.push(new Int16Array(18)); c3A.push(new Uint16Array(18)); e3wA.push(new Uint16Array(18));
   }
   const st = {
     cube, L1, depth: 0, path: [], done: false,
     best, bestLen: best.length, capLen: Infinity, minLeafBound: 999, goodLeaves: 0, spent: 0,
     fTw: new Int32Array(20), fFl: new Int32Array(20), fSl: new Int32Array(20),
-    fCp: new Int32Array(20), fHv: new Int32Array(20), fPf: new Int32Array(20), fE5: new Int32Array(20),
+    fCp: new Int32Array(20), fHv: new Int32Array(20), fPf: new Int32Array(20), fE5: new Int32Array(20), fC3: new Int32Array(20), fE3w: new Int32Array(20),
     fCnt: new Int32Array(20), fNext: new Int32Array(20),
-    obA, tbA, fbA, sbA, hbA, cbA, srtA, ebA, kbA,
+    obA, tbA, fbA, sbA, hbA, cbA, srtA, ebA, kbA, c3A, e3wA,
   };
   st.fTw[0] = twistOf(cube); st.fFl[0] = flipOf(cube); st.fSl[0] = sliceOf(cube);
   st.fCp[0] = cornerPermOf(cube); st.fHv[0] = h1(st.fTw[0], st.fFl[0], st.fSl[0]); st.fPf[0] = -1; st.fE5[0] = e5Of(cube);
+  st.fC3[0] = partialRank3(cube.cp); st.fE3w[0] = e3wOfEp(cube.ep);
   st.fCnt[0] = -1; st.fNext[0] = 0;
   return st;
 }
@@ -1157,8 +1261,8 @@ function levelSearchStep(st, allowance, capLen) {
   nodes = 0;
   nodeBudget = allowance;
   const cube = st.cube, L1 = st.L1, path = st.path;
-  const fTw = st.fTw, fFl = st.fFl, fSl = st.fSl, fCp = st.fCp, fHv = st.fHv, fPf = st.fPf, fCnt = st.fCnt, fNext = st.fNext, fE5 = st.fE5;
-  const obA = st.obA, tbA = st.tbA, fbA = st.fbA, sbA = st.sbA, hbA = st.hbA, cbA = st.cbA, srtA = st.srtA, ebA = st.ebA, kbA = st.kbA;
+  const fTw = st.fTw, fFl = st.fFl, fSl = st.fSl, fCp = st.fCp, fHv = st.fHv, fPf = st.fPf, fCnt = st.fCnt, fNext = st.fNext, fE5 = st.fE5, fC3 = st.fC3, fE3w = st.fE3w;
+  const obA = st.obA, tbA = st.tbA, fbA = st.fbA, sbA = st.sbA, hbA = st.hbA, cbA = st.cbA, srtA = st.srtA, ebA = st.ebA, kbA = st.kbA, c3A = st.c3A, e3wA = st.e3wA;
   const bufCpA = new Int8Array(8), bufCpB = new Int8Array(8);
   const bufEpA = new Int8Array(12), bufEpB = new Int8Array(12);
   function leafCoords() {
@@ -1193,18 +1297,34 @@ function levelSearchStep(st, allowance, capLen) {
         if (combined.length < st.bestLen) { st.best = combined; st.bestLen = combined.length; }
       }
     }
+    // Opposite-face junction: phase 2 starting on the face opposite phase
+    // 1's last face can still save a move when its second turn is on that
+    // last face (opposite faces commute, so simplify merges across).
+    bestLen = Math.min(st.bestLen, st.capLen);
+    if (p1.length > 0) {
+      const lf = faceOf(p1[p1.length - 1]);
+      const opp = lf < 3 ? lf + 3 : lf - 3;
+      if (!(p2 && p2.length > 1 && faceOf(p2[0]) === opp && faceOf(p2[1]) === lf)) {
+        const p2c = phase2SolveBB(cp, ep, sp, e3, c3, bestLen - p1.length + 1, opp);
+        if (p2c) {
+          const combined = simplify(p1.concat(p2c));
+          if (combined.length < st.bestLen) { st.best = combined; st.bestLen = combined.length; }
+        }
+      }
+    }
   }
   let depth = st.depth;
   let bestLen = Math.min(st.bestLen, st.capLen);
   path.length = L1;
-  let cTw = fTw[depth], cFl = fFl[depth], cSl = fSl[depth], cCp = fCp[depth], cHv = fHv[depth], cPf = fPf[depth], cE5 = fE5[depth];
+  let cTw = fTw[depth], cFl = fFl[depth], cSl = fSl[depth], cCp = fCp[depth], cHv = fHv[depth], cPf = fPf[depth], cE5 = fE5[depth], cC3 = fC3[depth], cE3w = fE3w[depth];
   while (true) {
     if (nodes > nodeBudget) break;
     if (fCnt[depth] === -1) {
       // Enter node.
       if (++nodes > nodeBudget) break;
       if (depth === L1) {
-        const leafBound = cornerMin[cCp] > e5Reach[cE5 * 17] ? cornerMin[cCp] : e5Reach[cE5 * 17];
+        let leafBound = cornerMin[cCp] > e5Reach[cE5 * 17] ? cornerMin[cCp] : e5Reach[cE5 * 17];
+        { const jb = jointReach[(cC3 * E3W_STATES + cE3w) * 17]; if (jb > leafBound) leafBound = jb; }
         if (cHv === 0 && L1 + leafBound - 1 < bestLen) {
             const [h, p1, lcp, lep, lsp, le3, lc3] = leafCoords();
           if (L1 + h - 1 < st.minLeafBound) st.minLeafBound = L1 + h - 1;
@@ -1218,13 +1338,13 @@ function levelSearchStep(st, allowance, capLen) {
         fCnt[depth] = 0; fNext[depth] = 0;
       } else if (cHv > L1 - depth) {
         fCnt[depth] = 0; fNext[depth] = 0;
-      } else if (L1 + (cornerReach[cCp * 17 + Math.min(L1 - depth, 16)] > e5Reach[cE5 * 17 + Math.min(L1 - depth, 16)] ? cornerReach[cCp * 17 + Math.min(L1 - depth, 16)] : e5Reach[cE5 * 17 + Math.min(L1 - depth, 16)]) - 1 >= bestLen) {
+      } else if (L1 + Math.max(cornerReach[cCp * 17 + Math.min(L1 - depth, 16)], e5Reach[cE5 * 17 + Math.min(L1 - depth, 16)], jointReach[(cC3 * E3W_STATES + cE3w) * 17 + Math.min(L1 - depth, 16)]) - 1 >= bestLen) {
         fCnt[depth] = 0; fNext[depth] = 0;
       } else {
         const rem = L1 - depth - 1;
         const remc = rem < 16 ? rem : 16;
-        const twB = cTw * 18, flB = cFl * 18, slB = cSl * 18, cpB = cCp * 18, e5B = cE5 * 18;
-        const ob = obA[depth], tb = tbA[depth], fb = fbA[depth], sb = sbA[depth], hb = hbA[depth], cb = cbA[depth], srt = srtA[depth], eb = ebA[depth], kb = kbA[depth];
+        const twB = cTw * 18, flB = cFl * 18, slB = cSl * 18, cpB = cCp * 18, e5B = cE5 * 18, c3B = cC3 * 18, e3wB = cE3w * 18;
+        const ob = obA[depth], tb = tbA[depth], fb = fbA[depth], sb = sbA[depth], hb = hbA[depth], cb = cbA[depth], srt = srtA[depth], eb = ebA[depth], kb = kbA[depth], c3b = c3A[depth], e3wb = e3wA[depth];
         let cnt = 0;
         const allow = ALLOWED[cPf + 1];
         const allowLen = ALLOWED_LEN[cPf + 1];
@@ -1256,7 +1376,10 @@ function levelSearchStep(st, allowance, capLen) {
           if (L1 + est - 1 >= bestLen) continue;
           { const e5r = e5Reach[ne5 * 17 + remc]; if (e5r > est) est = e5r; }
           if (L1 + est - 1 >= bestLen) continue;
-          ob[cnt] = m; tb[cnt] = ntw; fb[cnt] = nfl; sb[cnt] = nsl; hb[cnt] = ch; cb[cnt] = ncp; eb[cnt] = ne5;
+          const nc3 = c3Move18[c3B + m], ne3w = e3wMove[e3wB + m];
+          { const jr = jointReach[(nc3 * E3W_STATES + ne3w) * 17 + remc]; if (jr > est) est = jr; }
+          if (L1 + est - 1 >= bestLen) continue;
+          ob[cnt] = m; tb[cnt] = ntw; fb[cnt] = nfl; sb[cnt] = nsl; hb[cnt] = ch; cb[cnt] = ncp; eb[cnt] = ne5; c3b[cnt] = nc3; e3wb[cnt] = ne3w;
           kb[cnt] = est * 32 + ch;
           cnt++;
         }
@@ -1273,22 +1396,22 @@ function levelSearchStep(st, allowance, capLen) {
         // Backtrack.
         if (depth === 0) { st.done = true; break; }
         depth--;
-        cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth]; cE5 = fE5[depth];
+        cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth]; cE5 = fE5[depth]; cC3 = fC3[depth]; cE3w = fE3w[depth];
         continue;
       }
     }
     if (fNext[depth] < fCnt[depth]) {
       const ci = srtA[depth][fNext[depth]++];
       cTw = tbA[depth][ci]; cFl = fbA[depth][ci]; cSl = sbA[depth][ci]; cCp = cbA[depth][ci];
-      cHv = hbA[depth][ci]; cPf = FACE_OF[obA[depth][ci]]; cE5 = ebA[depth][ci];
+      cHv = hbA[depth][ci]; cPf = FACE_OF[obA[depth][ci]]; cE5 = ebA[depth][ci]; cC3 = c3A[depth][ci]; cE3w = e3wA[depth][ci];
       fTw[depth + 1] = cTw; fFl[depth + 1] = cFl; fSl[depth + 1] = cSl; fCp[depth + 1] = cCp;
-      fHv[depth + 1] = cHv; fPf[depth + 1] = cPf; fE5[depth + 1] = cE5; fCnt[depth + 1] = -1; fNext[depth + 1] = 0;
+      fHv[depth + 1] = cHv; fPf[depth + 1] = cPf; fE5[depth + 1] = cE5; fC3[depth + 1] = cC3; fE3w[depth + 1] = cE3w; fCnt[depth + 1] = -1; fNext[depth + 1] = 0;
       path[depth] = obA[depth][ci];
       depth++;
     } else {
       if (depth === 0) { st.done = true; break; }
       depth--;
-      cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth]; cE5 = fE5[depth];
+      cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth]; cE5 = fE5[depth]; cC3 = fC3[depth]; cE3w = fE3w[depth];
     }
   }
   st.depth = depth;
@@ -1298,12 +1421,16 @@ function levelSearchStep(st, allowance, capLen) {
 function moveName(m) { return FACES[faceOf(m)] + ['', '2', "'"][m % 3]; }
 
 // ---------------------------------------------------------------- main
+const WASM_B64 = "AGFzbQEAAAABdgxgJX9/f39/f39/f39/f39/f39/f39/f39/f39/f39/f39/f39/f38AYAABf2ABfwF/YA1/f39/f39/f39/f39/AGADf39/AGADf39/AX9gAn9/AGAAAGAKf39/f39/f39/fwBgBX9/f39/AGABfwBgAn9/AX8DIB8AAQECAwQFAgECBgcIBQcHAgcHAQkHCgoBAgQFBgsEBAUBcAEBAQUGAQGAMIBABgkBfwFBkN2fHQsH4wIaBm1lbW9yeQIAC2luaXRfdGFibGVzAAAIbGVhZl9wdHIAAQpsZWFmX2NvdW50AAIIc2xvdF9wdHIAAw1jcmVhdGVfc2VhcmNoAAQIc2V0X2Jlc3QABQtzdGVwX3NlYXJjaAAGCWhlYXBfYmFzZQAICnNsb3Rfc3RhdHMACQtzZXRfc2NyYXRjaAAKC2J1aWxkX3BydW5lAAsSYnVpbGRfY29ybmVyX3JlYWNoAA4IYnVpbGRfZTUADwtidWlsZF9qb2ludAARC2J1aWxkX2V4YWN0ABIIYnVpbGRfcDIAEwhpbml0X3BkYgAUEGJ1aWxkX2Nvcm5lcl9wZGIAFRBidWlsZF9lZGdlX3RyYW5zABYOYnVpbGRfZWRnZV9iZnMAFwtpZGFfc29sX3B0cgAYCWlkYV9zdGF0cwAZCmNyZWF0ZV9pZGEAGgxzZXRfaWRhX2Jlc3QAHAhzdGVwX2lkYQAdCuGZAh+ZAwBBACABNgK0j4CAAEEAIAA2ArCPgIAAQQAgAjYCuI+AgABBACADNgK8j4CAAEEAIAQ2AsCPgIAAQQAgBTYCxI+AgABBACAGNgLIj4CAAEEAIAc2AsyPgIAAQQAgCDYC0I+AgABBACAJNgLUj4CAAEEAIAo2AtiPgIAAQQAgCzYC3I+AgABBACAMNgLgj4CAAEEAIA02AuSPgIAAQQAgDjYC6I+AgABBACAPNgLsj4CAAEEAIBA2AvCPgIAAQQAgETYC9I+AgABBACASNgL4j4CAAEEAIBQ2AoCQgIAAQQAgEzYC/I+AgABBACAVNgKEkICAAEEAIBY2AoiQgIAAQQAgFzYCjJCAgABBACAYNgKQkICAAEEAIBk2ApSQgIAAQQAgGjYCmJCAgABBACAbNgKckICAAEEAIBw2AqCQgIAAQQAgHTYCpJCAgABBACAeNgKokICAAEEAIB82AqyQgIAAQQAgIDYCsJCAgABBACAhNgK0kICAAEEAICI2AriQgIAAQQAgIzYCvJCAgABBACAkNgLAkICAAAsIAEHQkICAAAsLAEEAKALQzICAAAsQACAAQczQAGxB4MyAgABqC9UEACAAQczQAGwiAEGAzYCAAGpBADYCACAAQfjMgIAAakIANwIAIABB8MyAgABqQsCEvYDw/AA3AgAgAEHszICAAGogDDYCACAAQeTMgIAAakIANwIAIABB4MyAgABqIAE2AgAgAEGEzYCAAGogCi0AADoAACAAQYXNgIAAaiAKLQABOgAAIABBhs2AgABqIAotAAI6AAAgAEGHzYCAAGogCi0AAzoAACAAQYjNgIAAaiAKLQAEOgAAIABBic2AgABqIAotAAU6AAAgAEGKzYCAAGogCi0ABjoAACAAQYvNgIAAaiAKLQAHOgAAIABBjM2AgABqIAstAAA6AAAgAEGNzYCAAGogCy0AAToAACAAQY7NgIAAaiALLQACOgAAIABBj82AgABqIAstAAM6AAAgAEGQzYCAAGogCy0ABDoAACAAQZHNgIAAaiALLQAFOgAAIABBks2AgABqIAstAAY6AAAgAEGTzYCAAGogCy0ABzoAACAAQZTNgIAAaiALLQAIOgAAIABBlc2AgABqIAstAAk6AAAgAEGWzYCAAGogCy0ACjoAACALLQALIQsgAEG404CAAGpBADYCACAAQejSgIAAakF/NgIAIABBmNKAgABqIAg2AgAgAEHI0YCAAGogBzYCACAAQfjQgIAAaiAGNgIAIABBqNCAgABqQX82AgAgAEHYz4CAAGogCTYCACAAQYjPgIAAaiAFNgIAIABBuM6AgABqIAQ2AgAgAEHozYCAAGogAzYCACAAQZjNgIAAaiACNgIAIABBl82AgABqIAs6AAALJQAgAEHM0ABsIgBB8MyAgABqIAI2AgAgAEHszICAAGogATYCAAupLgQyfwF+KH8BfiOAgICAAEEgayIDJICAgIAAQQAhBEEAQQA2AtDMgIAAAkAgAEHM0ABsIgVB6MyAgABqIgYoAgANACAFQfDMgIAAaiIHIAI2AgBBACEEIAVB5MyAgABqIggoAgAhCQJAIAFBAEgNACAFQezMgIAAaigCACIEIAIgBCACSBshCiAAQczQAGwiC0HgzICAAGoiDCAFQeDMgIAAaiINKAIAIg5BAnRqQdgGaiEPIAwgCUECdGoiBUE4aigCACEQIAVBiAFqKAIAIREgBUHYAWooAgAhEiAFQagCaigCACETIAVB+AJqKAIAIRQgBUHIA2ooAgAhFSAFQZgEaigCACEWIAVB6ARqKAIAIRcgBUG4BWooAgAhAiANQSxqIRggC0GI1ICAAGohGSALQeTNAGohGiALQfjMgIAAaiEbIAtB9MyAgABqIRwgC0GZ1ICAAGohHSALQZjUgIAAaiEeIAtBl9SAgABqIR8gC0GW1ICAAGohICALQZXUgIAAaiEhIAtBlNSAgABqISIgC0GT1ICAAGohIyALQZLUgIAAaiEkIAtBkdSAgABqISUgC0GQ1ICAAGohJiALQY/UgIAAaiEnIAtBjtSAgABqISggC0GN1ICAAGohKSALQYzUgIAAaiEqIAtBi9SAgABqISsgC0GK1ICAAGohLCALQYnUgIAAaiEtIA1BJGohLkEAIS9BACEEAkADQAJAAkACQCALIAlBAnQiMGoiMUHo0oCAAGoiMigCACIzQX9GDQAgMUG404CAAGooAgAhBQwBCyAEQQFqITQCQCAEIAFIDQAgNCEEDAULAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAAkACQAJAIA4gCUcNACAUDRIgDkEAKALgj4CAACAXQagKbCACakERbGotAAAiBUEAKALkj4CAACATai0AACIEQQAoAtyPgIAAIBZBEWxqLQAAIgIgBCACSxsiBCAFIARLG2ogCkoNEiADQQhqQQhqIBhBCGooAAA2AgAgAyAuKQIAIjU3AxggAyAYKQAANwMIAkAgDSgCACI2QQBKDQAgL0EebEHQkICAAGoiBUEAOgAAIDVCCIinIQIgNachFAwCC0EAIQRBACgCoJCAgAAhN0EAKAKckICAACE4A0AgA0EIaiA3IBkgBGotAAAiAkEMbGoiBS0AAGotAAAhOSADQQhqIAUtAAFqLQAAIRYgA0EIaiAFLQACai0AACETIANBCGogBS0AA2otAAAhFyADQQhqIAUtAARqLQAAIRUgA0EIaiAFLQAFai0AACEQIANBCGogBS0ABmotAAAhESADQQhqIAUtAAdqLQAAIRIgA0EIaiAFLQAIai0AACE6IANBCGogBS0ACWotAAAhOyADQQhqIAUtAApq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CyADRQ0AIAAgBGohAgNAIAIgAToAACACQQFqIQIgA0F/aiIDDQALCyAAC/IGAQt/QQAoAuSPgIAAIQBBgMV9IQFBACgC2I+AgAAiAiEDA0AgAyAAIAFqIgRBgLsCai0AADoAACADQRFqIARBgbsCai0AADoAACADQSJqIARBgrsCai0AADoAACADQTNqIARBg7sCai0AADoAACADQcQAaiEDIAFBBGoiAQ0ACyACQX9qIQVBACgCvI+AgAAhBkEBIQcDQCAFIAdqIQEgAiEEQQAhCANAQQAhCQJAIAQtAAAiA0UNAAJAIAMgASAGIAhqIgAvAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBAmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBBGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBBmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBCGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBCmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBDGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBDmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBEGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBEmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBFGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBFmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBGGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBGmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBHGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBHmovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELAkAgAyABIABBIGovAQBBEWxqLQAAIgpNDQAgCiEDIApFDQELIAMgASAAQSJqLwEAQRFsai0AACIAIAMgAEkbIQkLIARBAWogCToAACAEQRFqIQQgCEEkaiIIQYDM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aiAKai0AACEFCyAAIAU6AAYCQEF/QQAgCxtBASAJG0ECIAwbIgtBf0wNACAAQQhqIAtqLQAAIQYLIAAgBjoAByABIARBJGxqIQ1BACEMA0AgACACIAxBA3RqIgstAAdqLQAAIQkgACALLQAGai0AACEFIAAgCy0ABWotAAAhCiAAIAstAARqLQAAIQcgACALLQADai0AACEIIAAgCy0AAmotAAAhDiAAIAstAAFqLQAAIQ9BACEGAkAgACALLQAAai0AACILQQNPDQAgACALNgIIIABBADYCFEEBIQYLAkAgD0ECSw0AIABBCGogBkECdCILaiAPNgIAIABBFGogC2pBATYCACAGQQFqIQYLAkAgDkECSw0AIABBCGogBkECdCILaiAONgIAIABBFGogC2pBAjYCACAGQQFqIQYLAkAgCEECSw0AIABBCGogBkECdCILaiAINgIAIABBFGogC2pBAzYCACAGQQFqIQYLAkAgB0ECSw0AIABBCGogBkECdCILaiAHNgIAIABBFGogC2pBBDYCACAGQQFqIQYLAkAgCkECSw0AIABBCGogBkECdCILaiAKNgIAIABBFGogC2pBBTYCACAGQQFqIQYLAkAgBUECSw0AIABBCGogBkECdCILaiAFNgIAIABBFGogC2pBBjYCACAGQQFqIQYLAkAgCUECSw0AIABBCGogBkECdCIGaiAJNgIAIABBFGogBmpBBzYCAAsgACgCHEE0bEGMioCAAGooAgAhBSAAKAIYQTRsQYiKgIAAaigCACEKIAAoAhRBNGxBhIqAgABqKAIAIQcgAC0AECELAkBBASAALQAMIgl0IghBf2pBASAALQAIIg50Ig9xIgZFDQADQCAJQX9qIQkgBkF/aiAGcSIGDQALCwJAIAggD3JBfyALdEF/c3EiBkUNAANAIAtBf2ohCyAGQX9qIAZxIgYNAAsLIA0gDEEBdGogCiAHaiAFakEGbCAOQQF0aiAJaiALajsBACAMQQFqIgxBEkcNAAsgA0EDaiEDIARBAWoiBEHQAkcNAAtBACgCyI+AgAAhEEEAKAKgkICAACERQQAhEgNAIABBgAI7ABQgAEECOgAWIAAgAEEUaiASIBJB//8DcUEGbiIJQQZsayIKQf//A3EiC0EBdiIGai0AADoAACASQQZwIQUgEkEGbiEMAkAgC0EDSw0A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IAEgEzYCMCABICI2AiwgASAhNgIoIAEgIDYCJCABIB82AiAgAUKEgICA0AA3AxAgAUKCgICAMDcDCCABQoCAgIAQNwMAQQEhIgJAIB8gIE0NAEEAISIgAUEANgIEIAEgHzYCJAtBAiEfIAFBIGogIkECdCIiciAgNgIAIAEgInJBATYCAAJAIAEoAiQiICAhTA0AIAEgIDYCKCABIAEoAgQ2AghBASEfIAEoAiAiICAhTA0AIAEgIDYCJCABIAEoAgA2AgRBACEfCyABQSBqIB9BAnQiIHIgITYCACABICByQQI2AgAgASgCDCEfAkACQCABKAIoIiAgASgCLCIhSg0AQQMhIAwBCyABICA2AiwgASABKAIINgIMQQIhICABKAIkIiIgIUwNACABICI2AiggASABKAIENgIIQQEhICABKAIgIiIgIUwNACABICI2AiQgASABKAIANgIEQQAhIAsgAUEgaiAgQQJ0IiByICE2AgAgASAgciAfNgIAQQQhIAJAIAEoAiwiISATTA0AIAEgITYCMCABIAEoAgw2AhBBAyEgIAEoAigiISATTA0AIAEgITYCLCABIAEoAgg2AgxBAiEgIAEoAiQiISATTA0AIAEgITYCKCABIAEoAgQ2AghBASEgIAEoAiAiISATTA0AIAEgITYCJCABIAEoAgA2AgRBACEgCyABQaAHaiAdakGwA2ohISABQSBqICBBAnQiIGogEzYCACABICBqQQQ2AgAgASgCFCEfAkACQCABKAIwIiAgASgCNCITSg0AQQUhIAwBCyABICA2AjQgASABKAIQNgIUQQQhICABKAIsIiIgE0wNACABICI2AjAgASABKAIMNgIQQQMhICABKAIoIiIgE0wNACABICI2AiwgASABKAIINgIMQQIhICABKAIkIiIgE0wNACABICI2AiggASABKAIENgIIQQEhICABKAIgIiIgE0wNACABICI2AiQgASABKAIANgIEQQAhIAsgASAgQQJ0IiBqIB82AgAgAUEgaiAgaiATNgIAICEgASkDADcDACAhQQhqIAEpAwg3AwAgIUEQaiABQRBqIiIpAwA3AwAgHiABKAI0IiNBNGxBmIqAgABqKAIAIAEoAjAiJEE0bEGUioCAAGooAgAgASgCLCIlQTRsQZCKgIAAaigCACABKAIoIiZBNGxBjIqAgABqKAIAIAEoAiQiH0E0bEGIioCAAGooAgAgASgCICITQTRsQYSKgIAAaigCAGpqampqNgIAQQAhIEEAISECQCAEIAIgAyATaiInakHYAWotAAAiE0YNAEEBISEgGyATRg0AQQIhISAZIBNGDQBBAyEhIBcgE0YNAEEEISEgFSATRg0AQQVBfyASIBNGGyEhCyABQfADaiAdaiITQbADaiAhNgIAIAFBwABqIB1qIiFBsANqIAogJ2pB2AFqLQAANgIAAkAgBCACIAMgH2oiH2pB2AFqLQAAIidGDQBBASEgIBsgJ0YNAEECISAgGSAnRg0AQQMhICAXICdGDQBBBCEgIBUgJ0YNAEEFQX8gEiAnRhshIAsgE0G0A2ogIDYCACAhQbQDaiAKIB9qQdgBai0AADYCAEEAISBBACEfAkAgBCACIAMgJmoiJmpB2AFqLQAAIidGDQBBASEfIBsgJ0YNAEECIR8gGSAnRg0AQQMhHyAXICdGDQBBBCEfIBUgJ0YNAEEFQX8gEiAnRhshHwsgE0G4A2ogHzYCACAhQbgDaiAKICZqQdgBai0AADYCAAJAIAQgAiADICVqIh9qQdgBai0AACIlRg0AQQEhICAbICVGDQBBAiEgIBkgJUYNAEEDISAgFyAlRg0AQQQhICAVICVGDQBBBUF/IBIgJUYbISALIBNBvANqICA2AgAgIUG8A2ogCiAfakHYAWotAAA2AgBBACEgQQAhHwJAIAQgAiADICRqIiRqQdgBai0AACIlRg0AQQEhHyAbICVGDQBBAiEfIBkgJUYNAEEDIR8gFyAlRg0AQQQhHyAVICVGDQBBBUF/IBIgJUYbIR8LIBNBwANqIB82AgAgIUHAA2ogCiAkakHYAWotAAA2AgACQCAEIAIgAyAjaiIfakHYAWotAAAiI0YNAEEBISAgGyAjRg0AQQIhICAZICNGDQBBAyEgIBcgI0YNAEEEISAgFSAjRg0AQQVBfyASICNGGyEgCyATQcQDaiAgNgIAICFBxANqIAogH2pB2AFqLQAANgIAIANBDGohAyAeQQRqIR4gGkEMaiEaIBhBDGohGCAWQQxqIRYgFEEMaiEUIBFBDGohESAdQRhqIh0NAAtBACEaQX8hHyABIRggCyEWA0AgIiANNwMAIAEgDjcDCCABIA83AwAgASABIBpB+ABuIhtBAnRqIgMoAgA2AiAgG0GIf2wgGmohHQJAIBpB1wRLDQAgG0EBc0EDcSEhAkBBASAba0EDcUUNACAhIQQDQCADIANBBGoiEygCADYCACATIQMgBEF/aiIEDQALCyAbQX5qQQNJDQAgGyAhakECdCEEA0AgASAEaiIDIANBBGopAgA3AgAgA0EIaiADQQxqKQIANwIAIARBEGoiBEEURw0ACwsgASABIB1BGG0iIUECdGoiAygCADYCJCAhQWhsIB1qIRECQCAdQd8ASg0AICEhFAJAQQAgIWtBA3EiHUUNACAhIB1qIRQgHSEEA0AgAyADQQRqIhMoAgA2AgAgEyEDIARBf2oiBA0ACwsgIUF/akEDSQ0AICEgHWpBfGohBCABIBRBAnRqIQMDQCADIANBBGopAgA3AgAgA0EIaiADQQxqKQIANwIAIANBEGohAyAEQQRqIgQNAAsLIAEgASARQQZtIh1BAnRqIgMoAgA2AiggHUF6bCARaiEUAkAgEUERSg0AIB0hEQJAQQMgHWtBA3EiBEUNACAdIARqIREDQCADIANBBGoiEygCADYCACATIQMgBEF/aiIEDQALCyAdQQNJDQBBAyARayEEIAEgEUECdGohAwNAIAMgA0EEaikCADcCACADQQhqIANBDGopAgA3AgAgA0EQaiEDIARBfGoiBA0ACwsgASABIBRBAm0iEUECdGoiAygCADYCLCAUIBFBAXQiHmshIAJAIBRBA0oNACARIRQCQEECIBFrQQNxIgRFDQAgESAEaiEUA0AgAyADQQRqIhMoAgA2AgAgEyEDIARBf2oiBA0ACwsgEUEBakEDSQ0AQQIgFGshBCABIBRBAnRqIQMDQCADIANBBGopAgA3AgAgA0EIaiADQQxqKQIANwIAIANBEGohAyAEQXxqIgQNAAsLIAEgASAgQQJ0aigCADYCMAJAICBBAEoNACAfIB5rIB1BBmxrICFBGGxrIBtB+ABsayEEQQAgEUEDdCAdQRhsaiAhQeAAbGogG0HgA2xqayEDA0AgGCADaiITIBNBBGooAgA2AgAgA0EEaiEDIARBAWoiBEEASA0ACwsgASABKAIANgI0QQAhEUEAIRQDQCAWIBFqIAFB0ApqIBFqKAIAQdAFbCABQSBqIAFBoAdqIBRqIgNBEGooAgBBAnRqKAIAIgQgAUEgaiADQQxqKAIAQQJ0aigCACITSCABQSBqIANBFGooAgBBAnRqKAIAIiEgE0hqQQF0IBMgAUEgaiADQQhqKAIAQQJ0aigCACIdSCAEIB1IaiAhIB1IakEGbCAdIAFBIGogA0EEaigCAEECdGooAgAiG0ggEyAbSGogBCAbSGogISAbSGpBGGwgGyABQSBqIAMoAgBBAnRqKAIAIgNIIB0gA0hqIBMgA0hqIAQgA0hqICEgA0hqQfgAbGpqaiAhIARIcmo2AgAgEUEEaiERIBRBGGoiFEGwA0cNAAsgFkHIAGohFiAYQQRqIRggH0EBaiEfIBpBAWoiGkHQBUcNAAtBACEDIAwhEQNAQdB8ISEgESEdA0AgHSABQcAAaiAhaiIEQcQDaigCAEEAIAMgAUHwA2ogIWoiE0HEA2ooAgAiG3ZBAXEgG0EASBtHQQV0IARBwANqKAIAQQAgAyATQcADaigCACIbdkEBcSAbQQBIG0dBBHQgBEG8A2ooAgBBACADIBNBvANqKAIAIht2QQFxIBtBAEgbR0EDdCAEQbgDaigCAEEAIAMgE0G4A2ooAgAiG3ZBAXEgG0EASBtHQQJ0IARBtANqKAIAQQAgAyATQbQDaigCACIbdkEBcSAbQQBIG0dBAXQgBEGwA2ooAgBBACADIBNBsANqKAIAIgR2QQFxIARBAEgbR3JycnJyOgAAIB1BAWohHSAhQRhqIiENAAsgEUESaiERIANBAWoiA0HAAEcNAAsgDEGACWohDCALQYCVA2ohCyAQQQFqIhBBnAdHDQALIAFBgA1qJICAgIAAC6EPAhl/AX4jgICAgABB4ABrIgEkgICAgABBmN6qhQBBlN6qhQAgABsoAgBB/wFBgOCmFBCNgICAACECQQAoAoCthYUAQQBBgNiJBRCNgICAACEDIAFBCGpBCGpBADYCACABQYiSqNgANgAcIAFCgIKImMCggYMHNwAUIAFCADcDCEELQQUgABshBEEKQQQgABshBUEJQQMgABshBkEIQQIgABshB0EHQQEgABshCEEGQQAgABshCSADQYDsxAJqIQpBACEAQQAhCwNAAkAgAUEUaiALai0AACIMIAlHDQAgAUEgaiAAQQJ0Ig1qQQA2AgAgAUHAAGogDWogCzYCACAAQQFqIQALAkAgDCAIRw0AIAFBIGogAEECdCINakEBNgIAIAFBwABqIA1qIAs2AgAgAEEBaiEACwJAIAwgB0cNACABQSBqIABBAnQiDWpBAjYCACABQcAAaiANaiALNgIAIABBAWohAAsCQCAMIAZHDQAgAUEgaiAAQQJ0Ig1qQQM2AgAgAUHAAGogDWogCzYCACAAQQFqIQALAkAgDCAFRw0AIAFBIGogAEECdCINakEENgIAIAFBwABqIA1qIAs2AgAgAEEBaiEACwJAIAwgBEcNACABQSBqIABBAnQiDGpBBTYCACABQcAAaiAMaiALNgIAIABBAWohAAsgC0EBaiILQQxHDQALIAEtACghCwJAQQEgAS0AJCIGdCIEQX9qQQEgAS0AICIOdCIFcSIARQ0AA0AgBkF/aiEGIABBf2ogAHEiAA0ACwsgASgCVCEHIAEoAlAhCCABKAJMIQkgASgCSCENIAEoAkQhDyABKAJAIRAgAS0ALCEMAkAgBCAFciIFQQEgC3QiEUF/anEiAEUNAANAIAtBf2ohCyAAQX9qIABxIgANAAsLIAdBNGwhEiAIQTRsIRMgCUE0bCEUIA1BNGwhFSAPQTRsIRYgEEE0bCEXIAEtADAhBAJAIAUgEXIiEUEBIAx0IhhBf2pxIgBFDQADQCAMQX9qIQwgAEF/aiAAcSIADQALCyASQZiKgIAAaiESIBNBlIqAgABqIRMgFEGQioCAAGohFCAVQYyKgIAAaiEVIBZBiIqAgABqIRYgF0GEioCAAGohFyABLQA0IQUCQCARIBhyIhFBASAEdCIYQX9qcSIARQ0AA0AgBEF/aiEEIABBf2ogAHEiAA0ACwsgEigCACESIBMoAgAhEyAUKAIAIRQgFSgCACEVIBYoAgAhGSAXKAIAIRcCQCARIBhyQX8gBXRBf3NxIgBFDQADQCAFQX9qIQUgAEF/aiAAcSIADQALC0EAIRYgAiABQQhqIAdqLQAAQQBHQQV0IA5B+ABsIBkgF2ogFWogFGogE2ogEmpB0AVsaiAGQRhsaiALQQZsaiAMQQF0aiAEaiAFakEGdHIgAUEIaiAPai0AAEEAR0EBdCABQQhqIBBqLQAAQQBHciABQQhqIA1qLQAAQQBHQQJ0ciABQQhqIAlqLQAAQQBHQQN0ciABQQhqIAhqLQAAQQBHQQR0ciILciIAakEAOgAAIAMgAEHAAG0iDEEDdGogACAMQQZ0a0EFdUECdGoiACAAKAIAQQEgC3RyNgIAA0AgFkEBaiEIQc6Xm5wAIQ9BjpybnAAhDkGgx6+FACEUQQAhB0EAIRUDQCAVQdAFbCETQQAhESAUIQ0DQAJAAkACQCADIBEgE2oiAEEDdGoiECgCACIJDQAgECgCBEUNAiAAQRJsIRIMAQsgAEESbCESA0BBACEAIA8gCUEAIAlrcWdBbmxqIQYgDSELA0ACQCACIAsoAgAiBEEGdGogBiAAai0AACIMaiIFLQAAQf8BRw0AIAUgCDoAAEEBIQcgCiAEQQN0aiAMQQN2QRxxaiIEIAQoAgBBASAMdHI2AgALIAtBBGohCyAAQQFqIgBBEkcNAAsgCUF/aiAJcSIJDQALCyAQKAIEIglFDQAgEkECdEGgx6+FAGohEANAQQAhACAOIAlBACAJa3FnQW5saiEGIBAhCwNAAkAgAiALKAIAIgRBBnRqIAYgAGotAAAiDGoiBS0AAEH/AUcNACAFIAg6AABBASEHIAogBEEDdGogDEEDdkEccWoiBCAEKAIAQQEgDHRyNgIACyALQQRqIQsgAEEBaiIAQRJHDQALIAlBf2ogCXEiCQ0ACwsgDUHIAGohDSARQQFqIhFB0AVHDQALIA5BgAlqIQ4gFEGAlQNqIRQgD0GACWohDyAVQQFqIhVBnAdHDQALAkAgB0UNAEGAlLt9IQsDQCADIAtqIgBBgNiJBWoiDCkCACEaIAxCADcCACAAQYDsxAJqIBo3AgAgAEGI2IkFaiIMKQIAIRogDEIANwIAIABBiOzEAmogGjcCACALQRBqIgsNAAsgFkEJSyEAIAghFiAARQ0BCwtBACELA0ACQCACIAtqIgAtAABB/wFHDQAgAEEMOgAACwJAIABBAWoiDC0AAEH/AUcNACAMQQw6AAALAkAgAEECaiIMLQAAQf8BRw0AIAxBDDoAAAsCQCAAQQNqIgAtAABB/wFHDQAgAEEMOgAACyALQQRqIgtBgOCmFEcNAAsgAUHgAGokgICAgAALCABBoI/cnAALoQEAQQAgAEHoHGwiAEGgkNycAGooAgA2AuCshYUAQQAgAEGkkNycAGooAgA2AuSshYUAQQAgAEGokNycAGooAgA2AuishYUAQQAgAEGskNycAGooAgA2AuyshYUAQQAgAEGwkNycAGooAgA2AvCshYUAQQAgAEGUkNycAGooAgA2AvSshYUAQQAgAEH0rNycAGooAgA2AvishYUAQeCshYUAC8IQARd/IABB6BxsIgNBnJDcnABqQgA3AgAgA0GQkNycAGogAjYCACADQaSQ3JwAaiIEQgA3AgAgA0GskNycAGpCADcCACABLQAAIgVBsCdsIQYCQEEBIAEtAAEiB3QiCEF/akEBIAV0IglxIgVFDQADQCAHQX9qIQcgBUF/aiAFcSIFDQALCyAHQdAFbCAGaiEGAkBBASABLQACIgd0IgpBf2ogCCAJciIIcSIFRQ0AA0AgB0F/aiEHIAVBf2ogBXEiBQ0ACwsgB0H4AGwgBmohBgJAQQEgAS0AAyIHdCIJQX9qIAogCHIiCHEiBUUNAANAIAdBf2ohByAFQX9qIAVxIgUNAAsLIAdBGGwgBmohBgJAQQEgAS0ABCIHdCIKQX9qIAkgCHIiCHEiBUUNAANAIAdBf2ohByAFQX9qIAVxIgUNAAsLIAdBBmwgBmohBgJAQQEgAS0ABSIHdCIJQX9qIAogCHIiCHEiBUUNAANAIAdBf2ohByAFQX9qIAVxIgUNAAsLIAdBAXQgBmohBgJAQQEgAS0ABiIHdCIKQX9qIAkgCHIiCHEiBUUNAANAIAdBf2ohByAFQX9qIAVxIgUNAAsLIAcgBmohBgJAIAogCHJBfyABLQAHIgd0QX9zcSIFRQ0AA0AgB0F/aiEHIAVBf2ogBXEiBQ0ACwsgA0GokNycAGohCyADQaCQ3JwAaiEMIABB6BxsIgVBzJDcnABqIAcgBmoiDTYCACAFQayR3JwAaiABLQAOQdkFbCABLQANQfMBbCABLQAMQdEAbCABLQALQRtsIAEtAApBCWwgAS0ACUEDbCABLQAIampqampqIg47AQAgBUGQkNycAGohBiAFQfyT3JwAaiEPIAVB3JHcnABqIRAgAUEcaiEIIAFBHWohCSABQR5qIQogAUEfaiERIAFBIGohEiABQSFqIRMgAUEiaiEUIAFBI2ohFSABQSRqIRYgAUElaiEXIAFBJmohGCABQSdqIRlBACEHA0AgBiAHaiEFAkAgByABLQAQIgNHDQAgBUHMAWpBADoAACAFQewDaiAILQAAOgAAIAEtABAhAwsCQCAHQQZqIgcgA0cNACAFQdIBakEAOgAAIAVB8gNqIAgtAAA6AAALAkAgB0F6aiIDIAEtABEiB0cNACAFQcwBakEBOgAAIAVB7ANqIAktAAA6AAAgAS0AESEHCwJAIANBBmoiAyAHRw0AIAVB0gFqQQE6AAAgBUHyA2ogCS0AADoAAAsCQCADQXpqIgMgAS0AEiIHRw0AIAVBzAFqQQI6AAAgBUHsA2ogCi0AADoAACABLQASIQcLAkAgA0EGaiIDIAdHDQAgBUHSAWpBAjoAACAFQfIDaiAKLQAAOgAACwJAIANBemoiAyABLQATIgdHDQAgBUHMAWpBAzoAACAFQewDaiARLQAAOgAAIAEtABMhBwsCQCADQQZqIgMgB0cNACAFQdIBakEDOgAAIAVB8gNqIBEtAAA6AAALAkAgA0F6aiIDIAEtABQiB0cNACAFQcwBakEEOgAAIAVB7ANqIBItAAA6AAAgAS0AFCEHCwJAIANBBmoiAyAHRw0AIAVB0gFqQQQ6AAAgBUHyA2ogEi0AADoAAAsCQCADQXpqIgMgAS0AFSIHRw0AIAVBzAFqQQU6AAAgBUHsA2ogEy0AADoAACABLQAVIQcLAkAgA0EGaiIDIAdHDQAgBUHSAWpBBToAACAFQfIDaiATLQAAOgAACwJAIANBemoiAyABLQAWIgdHDQAgBUHMAWpBBjoAACAFQewDaiAULQAAOgAAIAEtABYhBwsCQCADQQZqIgMgB0cNACAFQdIBakEGOgAAIAVB8gNqIBQtAAA6AAALAkAgA0F6aiIDIAEtABciB0cNACAFQcwBakEHOgAAIAVB7ANqIBUtAAA6AAAgAS0AFyEHCwJAIANBBmoiAyAHRw0AIAVB0gFqQQc6AAAgBUHyA2ogFS0AADoAAAsCQCADQXpqIgMgAS0AGCIHRw0AIAVBzAFqQQg6AAAgBUHsA2ogFi0AADoAACABLQAYIQcLAkAgA0EGaiIDIAdHDQAgBUHSAWpBCDoAACAFQfIDaiAWLQAAOgAACwJAIANBemoiAyABLQAZIgdHDQAgBUHMAWpBCToAACAFQewDaiAXLQAAOgAAIAEtABkhBwsCQCADQQZqIgMgB0cNACAFQdIBakEJOgAAIAVB8gNqIBctAAA6AAALAkAgA0F6aiIDIAEtABoiB0cNACAFQcwBakEKOgAAIAVB7ANqIBgtAAA6AAAgAS0AGiEHCwJAIANBBmoiAyAHRw0AIAVB0gFqQQo6AAAgBUHyA2ogGC0AADoAAAsCQCADQXpqIgMgAS0AGyIHRw0AIAVBzAFqQQs6AAAgBUHsA2ogGS0AADoAACABLQAbIQcLAkAgA0EGaiIDIAdHDQAgBUHSAWpBCzoAACAFQfIDaiAZLQAAOgAACyADQXtqIgdBBkcNAAtBACgCkN6qhQAgDUGLEWxqIA5B//8DcWotAAAhASAQIA9BACgClN6qhQAQm4CAgAAhByAAQegcbCIFQeKR3JwAaiAFQYKU3JwAakEAKAKY3qqFABCbgICAACEDIAVB/JbcnABqQQA2AgAgBUGcltycAGpBfzYCACAFQZiQ3JwAakHAhD02AgAgBUHcl9ycAGogAyAHIAEgByABSxsiASADIAFLGyIBNgIAIAVB9KzcnABqIAE2AgAgBUGUkNycAGogATYCAAJAIAEgAkgNACAMQQE2AgALAkAgAQ0AIARBATYCACAMQQE2AgAgC0EANgIACwv8CAEGfyOAgICAAEHAAGsiA0KAgICAEDcDACADQoKAgIAwNwMIIANChICAgNAANwMQIAMgAC0AACIENgIgIAMgAC0AASIFNgIkIAMgAC0AAiIGNgIoIAMgAC0AAzYCLCADIAAtAAQiBzYCMCADIAAtAAU2AjRBASEAAkAgBCAFTQ0AQQAhACADQQA2AgQgAyAENgIkCyADQSBqIABBAnQiAHIgBTYCACADIAByQQE2AgBBAiEAAkAgAygCJCIFIAZMDQAgAyAFNgIoIAMgAygCBDYCCEEBIQAgAygCICIFIAZMDQAgAyAFNgIkIAMgAygCADYCBEEAIQALIANBIGogAEECdCIAciAGNgIAIAMgAHJBAjYCAEEDIQAgAygCDCEFAkAgAygCKCIEIAMoAiwiBkwNACADIAQ2AiwgAyADKAIINgIMQQIhACADKAIkIgQgBkwNACADIAQ2AiggAyADKAIENgIIQQEhACADKAIgIgQgBkwNACADIAQ2AiQgAyADKAIANgIEQQAhAAsgA0EgaiAAQQJ0IgByIAY2AgAgAyAAciAFNgIAQQQhAAJAIAMoAiwiBiAHTA0AIAMgBjYCMCADIAMoAgw2AhBBAyEAIAMoAigiBiAHTA0AIAMgBjYCLCADIAMoAgg2AgxBAiEAIAMoAiQiBiAHTA0AIAMgBjYCKCADIAMoAgQ2AghBASEAIAMoAiAiBiAHTA0AIAMgBjYCJCADIAMoAgA2AgRBACEACyADQSBqIABBAnQiAGogBzYCACADIABqQQQ2AgAgAygCFCEGQQUhAAJAIAMoAjAiBSADKAI0IgdMDQAgAyAFNgI0IAMgAygCEDYCFEEEIQAgAygCLCIFIAdMDQAgAyAFNgIwIAMgAygCDDYCEEEDIQAgAygCKCIFIAdMDQAgAyAFNgIsIAMgAygCCDYCDEECIQAgAygCJCIFIAdMDQAgAyAFNgIoIAMgAygCBDYCCEEBIQAgAygCICIFIAdMDQAgAyAFNgIkIAMgAygCADYCBEEAIQALIAMgAEECdCIAaiAGNgIAIANBIGogAGogBzYCACACIAMoAhAiACADKAIMIgdIIAMoAhQiBiAHSGpBAXQgByADKAIIIgVIIAAgBUhqIAYgBUhqQQZsIAUgAygCBCIESCAHIARIaiAAIARIaiAGIARIakEYbCAEIAMoAgAiCEggBSAISGogByAISGogACAISGogBiAISGpB+ABsampqIAYgAEhyIAMoAjRBNGxBmIqAgABqKAIAIAMoAjBBNGxBlIqAgABqKAIAIAMoAixBNGxBkIqAgABqKAIAIAMoAihBNGxBjIqAgABqKAIAIAMoAiRBNGxBiIqAgABqKAIAIAMoAiBBNGxBhIqAgABqKAIAampqampB0AVsakEGdGogASAGai0AAEEAR0EFdCABIABqLQAAQQBHQQR0IAEgB2otAABBAEdBA3QgASAFai0AAEEAR0ECdCABIARqLQAAQQBHQQF0IAEgCGotAABBAEdycnJycmotAAALQwEBfyAAQegcbCIAQZCQ3JwAaiABNgIAAkAgAEGgkNycAGoiAigCAA0AIABBlJDcnABqKAIAIAFIDQAgAkEBNgIACwuvDwEgf0EAIQICQCAAQegcbCIDQaCQ3JwAaiIEKAIADQBBACECIANBnJDcnABqIgUoAgAhBgJAIAFBAEgNACADQZCQ3JwAaiEHIABB6BxsIghBkJDcnABqIQkgCEGcGWohCiAIQfyW3JwAaiELIAhBnJbcnABqIQwgCEGYkNycAGohDSAIQZSQ3JwAaiEOQQAoApjeqoUAIQ9BACgClN6qhQAhEEEAKAKQ3qqFACERQQAhAgJAA0ACQAJAAkAgCCAGQQJ0IhJqIhNBnJbcnABqIhQoAgAiFUF/Rg0AIBNB/JbcnABqKAIAIQMMAQsgAkEBaiEWAkAgAiABSA0AIBYhAgwFCwJAAkAgBkEBTg0AQX8hAwwBCyAGIAhqQdus3JwAai0AAEECdEGQiYCAAGooAgAhAwsgA0H/iICAAGotAAAiAkEBIAJBAUsbIRcgCSAGQQFqIhhBDGxqIgJB8gNqIRkgAkHSAWohGiACQewDaiEbIAJBzAFqIRwgCSAYQQF0akGcAWohHSAJIBhBAnRqQTxqIR4gA0ESbEGSiICAAGohAkEAIRUDQCAHIAYgAi0AACIfEJ6AgIAAIBwgGyAQEJuAgIAAIQMCQAJAIBogGSAPEJuAgIAAIiAgAyARIB4oAgBBixFsaiAdLwEAai0AACIhIAMgIUsbIgMgICADSxsiICAYaiIDIA4oAgBMDQAgAyANKAIATg0BIA0gAzYCAAwBCyAJIAZBEmxqIBVqQawIaiAfOgAAIAkgBkHIAGxqIBVBAnRqQdwLaiAgNgIAIBVBAWohFQsgAkEBaiECIBdBf2oiFw0ACwJAIBVBAUgNAEEAIQICQCAVQQhJDQAgFUH4////B3EhFyAJIAZBEmxqISBBACECA0AgICACaiIDQaMZaiACQQdqOgAAIANBohlqIAJBBmo6AAAgA0GhGWogAkEFajoAACADQaAZaiACQQRqOgAAIANBnxlqIAJBA2o6AAAgA0GeGWogAkECajoAACADQZ0ZaiACQQFqOgAAIANBnBlqIAI6AAAgAkEIaiICIBdHDQALCwJAIBVBB3EiA0UNACAKIAZBEmxqIRcDQCAXIAJqQZCQ3JwAaiACOgAAIAJBAWohAiADQX9qIgMNAAsLIBVBAUYNACAJIAZBEmwiG2ohIEEBIRhBnBkhGSAGQcgAbCEhA0AgCSAhaiAgIBhqQZwZai0AACIaQQJ0akHcC2ooAgAhHyAZIQICQAJAA0AgCCAhaiAgIAJqIgMtAAAiF0ECdGpB7JvcnABqKAIAIB9MDQEgA0EBaiAXOgAAIAJB5WZqIQMgAkF/aiECIANBAUoNAAtBACECDAELIAJB5WZqIQILIAggG2ogAmpBrKncnABqIBo6AAAgGUEBaiEZIBhBAWoiGCAVRw0ACyAUIBU2AgBBACEDIBNB/JbcnABqQQA2AgAgFiECDAELIBQgFTYCAEEAIQMgE0H8ltycAGpBADYCAAJAIBVFDQAgFiECDAELAkAgBg0AQQAhBgJAIA0oAgAiAiAHKAIASA0AIBYhAgwFCyAFQQA2AgAgDiACNgIAIAxBfzYCACALQQA2AgAgDUHAhD02AgAgFiECDAILIAZBf2ohBiAWIQIMAQsCQCADIBVODQAgCSASakHsBmogA0EBajYCACAHIAYgCSAGQRJsaiIXIBcgA2pBnBlqLQAAIiBqQawIai0AACIDEJ6AgIAAIAkgBmpBzBxqIAM6AAAgCSAGQQFqIhdBAnRqIgNBzAdqIAkgBkHIAGxqICBBAnRqQdwLaigCACIgNgIAAkAgIA0AIABB6BxsIgNBqJDcnABqIBc2AgAgA0GkkNycAGpBATYCAEEAIQMCQAJAIAZBAEgNACAGQQFqIhVBA3EhCAJAIAZBA0kNACAVQXxxISEgAEHoHGxBkJDcnABqIR9BACEDA0AgHyADaiIgQSRqICBBzBxqKAIANgIAICEgA0EEaiIDRw0ACwsCQCAIRQ0AIAMgAEHoHGxqQdys3JwAaiEDA0AgA0HYY2ogAy0AADoAACADQQFqIQMgCEF/aiIIDQALC0EAISBBACAXNgKgj9ycACAGQQBIDQEgFUEDcSEhAkAgBkEDSQ0AIBVBfHEhHyAAQegcbEGQkNycAGohFUEAISBBqI/cnAAhAwNAIANBfGogFSAgaiIIQcwcai0AADYCACADIAhBzRxqLQAANgIAIANBBGogCEHOHGotAAA2AgAgA0EIaiAIQc8cai0AADYCACADQRBqIQMgHyAgQQRqIiBHDQALCyAhRQ0BICBBAnRBpI/cnABqIQMgICAAQegcbGpB3KzcnABqIQgDQCADIAgtAAA2AgAgCEEBaiEIIANBBGohAyAhQX9qIiENAAwCCwtBACAXNgKgj9ycAAsgFyEGDAQLIANB7AZqQQA2AgAgA0GMBmpBfzYCACAXIQYMAQsCQCAGDQBBACEGIA0oAgAiAyAHKAIATg0DIAVBADYCACAOIAM2AgAgDEF/NgIAIAtBADYCACANQcCEPTYCAAwBCyAGQX9qIQYLIAIgAUwNAAwCCwsgBEEBNgIACyAFIAY2AgAgAEHoHGxBrJDcnABqIgMgAykCACACrXw3AgALIAILrQUBB39BACgCvI+AgAAgAEE8aiIDIAFBAnRqKAIAQSRsaiACQQF0ai8BACEEIABBnAFqIgUgAUEBaiIGQQF0aiAFIAFBAXRqLwEAQRJsIAJqQQF0QZDgqoUAai8BADsBACADIAZBAnRqIAQ2AgBBACgCoN6qhQAhBCAAQcwBaiIDIAFBDGwiBUEMaiIGaiIBIAJBDGwiB0Gw3qqFAGoiAiADIAVqIgMtAABqLQAAIgg6AAAgAEHsA2oiCSAGaiIAIAggBCAHaiIEai0AACAJIAVqIgUtAABzOgAAIAEgAiADLQABai0AACIGOgABIAAgBCAGai0AACAFLQABczoAASABIAIgAy0AAmotAAAiBjoAAiAAIAQgBmotAAAgBS0AAnM6AAIgASACIAMtAANqLQAAIgY6AAMgACAEIAZqLQAAIAUtAANzOgADIAEgAiADLQAEai0AACIGOgAEIAAgBCAGai0AACAFLQAEczoABCABIAIgAy0ABWotAAAiBjoABSAAIAQgBmotAAAgBS0ABXM6AAUgASACIAMtAAZqLQAAIgY6AAYgACAEIAZqLQAAIAUtAAZzOgAGIAFBB2ogAiADQQdqLQAAai0AACIGOgAAIABBB2ogBCAGai0AACAFQQdqLQAAczoAACABQQhqIAIgA0EIai0AAGotAAAiBjoAACAAQQhqIAQgBmotAAAgBUEIai0AAHM6AAAgAUEJaiACIANBCWotAABqLQAAIgY6AAAgAEEJaiAEIAZqLQAAIAVBCWotAABzOgAAIAFBCmogAiADQQpqLQAAai0AACIGOgAAIABBCmogBCAGai0AACAFQQpqLQAAczoAACABQQtqIAIgA0ELai0AAGotAAAiAToAACAAQQtqIAQgAWotAAAgBUELai0AAHM6AAALC6wHAQBBgAgLpAcAAQIDBAUGBwgJCgsMDQ4PEBEDBAUGBwgJCgsMDQ4PEBEAAAAAAQIGBwgJCgsMDQ4PEBEAAAAAAQIDBAUJCgsMDQ4PEBEAAAADBAUGBwgMDQ4PEBEAAAAAAAAAAQIGBwgJCgsPEBEAAAAAAAAAAQIDBAUJCgsMDQ4AAAAAAAASDw8PDAwMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAQAAAAEAAAACAAAAAgAAAAIAAAADAAAAAwAAAAMAAAAEAAAABAAAAAQAAAAFAAAABQAAAAUAAAAAAAAAAAAAAAAAAAABAAAAAgAAAAMAAAAEAAAABQAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAgAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAMAAAADAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAEAAAABgAAAAQAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAABQAAAAoAAAAKAAAABQAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAYAAAAPAAAAFAAAAA8AAAAGAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAHAAAAFQAAACMAAAAjAAAAFQAAAAcAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAACAAAABwAAAA4AAAARgAAADgAAAAcAAAACAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAkAAAAkAAAAVAAAAH4AAAB+AAAAVAAAACQAAAAJAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAKAAAALQAAAHgAAADSAAAA/AAAANIAAAB4AAAALQAAAAoAAAABAAAAAAAAAAAAAAABAAAACwAAADcAAAClAAAASgEAAM4BAADOAQAASgEAAKUAAAA3AAAACwAAAAEAAAAAAAAAAQAAAAwAAABCAAAA3AAAAO8BAAAYAwAAnAMAABgDAADvAQAA3AAAAEIAAAAMAAAAAQAAAAC8AwRuYW1lAAwLc2VhcmNoLndhc20BhgMfAAtpbml0X3RhYmxlcwEIbGVhZl9wdHICCmxlYWZfY291bnQDCHNsb3RfcHRyBA1jcmVhdGVfc2VhcmNoBQhzZXRfYmVzdAYLc3RlcF9zZWFyY2gHDHBhcnRpYWxSYW5rMwgJaGVhcF9iYXNlCQpzbG90X3N0YXRzCgtzZXRfc2NyYXRjaAsLYnVpbGRfcHJ1bmUMB2Jmc1BhaXINBm1lbXNldA4SYnVpbGRfY29ybmVyX3JlYWNoDwhidWlsZF9lNRAHZTVPZkVwQxELYnVpbGRfam9pbnQSC2J1aWxkX2V4YWN0EwhidWlsZF9wMhQIaW5pdF9wZGIVEGJ1aWxkX2Nvcm5lcl9wZGIWEGJ1aWxkX2VkZ2VfdHJhbnMXDmJ1aWxkX2VkZ2VfYmZzGAtpZGFfc29sX3B0chkJaWRhX3N0YXRzGgpjcmVhdGVfaWRhGwxlZGdlU2V0Qm91bmQcDHNldF9pZGFfYmVzdB0Ic3RlcF9pZGEeDWlkYUNoaWxkRnJhbWUHEgEAD19fc3RhY2tfcG9pbnRlcgkKAQAHLnJvZGF0YQA4CXByb2R1Y2VycwEMcHJvY2Vzc2VkLWJ5AQxVYnVudHUgY2xhbmcRMTguMS4zICgxdWJ1bnR1MSkALA90YXJnZXRfZmVhdHVyZXMCKw9tdXRhYmxlLWdsb2JhbHMrCHNpZ24tZXh0";
+let wasm = null;
+let wasmMem = null;
+let wasmScratch = 0;
+let nextSlot = 0;
+let idaSlotNext = 0;
 buildMoveTables(); buildConjTables();
-buildPruningTables();
-buildPhase2Table();
-buildCornerReach();
-buildEdge5();
-buildExactH1();
+for (let cIdx = 0; cIdx < 40320; cIdx++) for (let mi = 0; mi < 10; mi++) cornerMove2[cIdx * 10 + mi] = cornerMove[cIdx * 18 + PHASE2_MOVES[mi]];
+buildPartialMoves();
+if (!initWasm()) jsBuildAll();
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -1334,7 +1461,269 @@ for (const id of readdirSync(I).sort()) {
 // Screening stage: resumable searches at phase-1 lengths up to 11 run to
 // completion (cheap) for every variant. Deep stages continue these same
 // searches instead of re-exploring.
+
+// ---- WASM engines ----
+// The resumable phase-1 level search, the startup table builders, the
+// pattern databases and an IDA* optimal search also run as a small
+// WebAssembly module (C source compiled offline; the binary is embedded
+// below). The level search mirrors the JS search exactly (same tables,
+// bounds, node counting) and emits promising G1 leaves to JS, which runs
+// phase 2 and reports the improved totals back. If instantiation fails
+// for any reason the JS tables and search above are used unchanged.
+
+
+function initWasm() {
+  try {
+    const bytes = Buffer.from(WASM_B64, 'base64');
+    const mod = new WebAssembly.Module(bytes);
+    const inst = new WebAssembly.Instance(mod, {});
+    wasm = inst.exports;
+    wasmMem = wasm.memory;
+    let off = wasm.heap_base();
+    const pending = [];
+    const put = (arr) => {
+      off = (off + 7) & ~7;
+      const p = off;
+      pending.push([p, arr]);
+      off += arr.byteLength;
+      return p;
+    };
+    const alloc = (Ctor, len) => {
+      off = (off + 7) & ~7;
+      const p = off;
+      off += len * Ctor.BYTES_PER_ELEMENT;
+      return p;
+    };
+    const pTw = put(twistMove), pFl = put(flipMove), pSl = put(sliceMove), pCp = put(cornerMove);
+    const pE5 = alloc(Uint32Array, E5_STATES * 18), pC3 = alloc(Uint16Array, 336 * 18), pE3w = alloc(Uint16Array, E3W_STATES * 18);
+    const pTS = alloc(Uint8Array, 2187 * 495), pFS = alloc(Uint8Array, 2048 * 495), pTF = alloc(Uint8Array, 2187 * 2048);
+    const pCR = alloc(Uint8Array, 40320 * 17), pER = alloc(Uint8Array, E5_STATES * 17), pJR = alloc(Uint8Array, 336 * E3W_STATES * 17), pCM = alloc(Uint8Array, 40320);
+    const pEhK = alloc(Uint32Array, EH_CAP), pEhD = alloc(Uint8Array, EH_CAP);
+    const pTwV = put(twistMinVal), pTwM = put(twistMinMask), pFlC = put(flipConj), pFlR = put(flipCorr), pSlC = put(sliceConj);
+    const pCS = alloc(Uint8Array, 40320 * 24), pUS = alloc(Uint8Array, 40320 * 24), pCE = alloc(Uint8Array, 40320 * 336), pUC = alloc(Uint8Array, 40320 * 336);
+    const pp2K = alloc(Uint32Array, P2_CAP), pp2T = alloc(Uint8Array, P2_CAP);
+    const mCp = new Uint8Array(18 * 8), mEp = new Uint8Array(18 * 12);
+    for (let m = 0; m < 18; m++) {
+      for (let i = 0; i < 8; i++) mCp[m * 8 + i] = MOVE[m].cp[i];
+      for (let i = 0; i < 12; i++) mEp[m * 12 + i] = MOVE[m].ep[i];
+    }
+    const pmCp = put(mCp), pmEp = put(mEp);
+    const pCp2 = put(cornerMove2), pUd = put(udEdgeMove), pSp = put(slicePermMove), pE3 = put(edge3Move), pC3m = put(corner3Move);
+    const pp2Par = alloc(Uint32Array, P2_CAP), pp2Mov = alloc(Uint8Array, P2_CAP), pp2Dis = alloc(Uint8Array, P2_CAP);
+    const pScratch = alloc(Uint32Array, 16000000);
+    const pCpdb = alloc(Uint8Array, 40320 * 2187), pEpdbA = alloc(Uint8Array, 924 * 720 * 64), pEpdbB = alloc(Uint8Array, 924 * 720 * 64);
+    const mCo = new Uint8Array(18 * 8), mEo = new Uint8Array(18 * 12);
+    for (let m = 0; m < 18; m++) {
+      for (let i = 0; i < 8; i++) mCo[m * 8 + i] = MOVE[m].co[i];
+      for (let i = 0; i < 12; i++) mEo[m * 12 + i] = MOVE[m].eo[i];
+    }
+    const pmCo = put(mCo), pmEo = put(mEo);
+    wasmScratch = (off + 7) & ~7;
+    const needBytes = wasmScratch + 1024;
+    if (needBytes > wasmMem.buffer.byteLength) {
+      wasmMem.grow(Math.ceil((needBytes - wasmMem.buffer.byteLength) / 65536));
+    }
+    for (const [p, arr] of pending) new arr.constructor(wasmMem.buffer, p, arr.length).set(arr);
+    wasm.init_tables(pTw, pFl, pSl, pCp, pE5, pC3, pE3w, pTS, pFS, pTF, pCR, pER, pJR, pCM,
+      pEhK, pEhD, pTwV, pTwM, pFlC, pFlR, pSlC, pCS, pUS, pCE, pUC, pp2K, pp2T, pmCp, pmEp,
+      pCp2, pUd, pSp, pE3, pC3m, pp2Par, pp2Mov, pp2Dis);
+    wasm.set_scratch(pScratch, 16000000);
+    wasm.init_pdb(pCpdb, pEpdbA, pEpdbB, pmCo, pmEo);
+    wasm.build_prune();
+    wasm.build_corner_reach();
+    wasm.build_e5();
+    wasm.build_joint();
+    wasm.build_exact();
+    p2Count = wasm.build_p2();
+    // Pattern-database builds are skipped: at roughly 12 s of startup
+    // they cost more search nodes than the IDA* stage they feed can
+    // repay on cubes whose incumbent is still 19 or more (the PDB bound
+    // sits near 12 there, so the IDA* tree explodes). The budget goes
+    // to deeper two-phase stages instead.
+    const buf = wasmMem.buffer;
+    pruneTwistSlice = new Uint8Array(buf, pTS, 2187 * 495);
+    pruneFlipSlice = new Uint8Array(buf, pFS, 2048 * 495);
+    pruneTwistFlip = new Uint8Array(buf, pTF, 2187 * 2048);
+    pruneCornerSlice = new Uint8Array(buf, pCS, 40320 * 24);
+    pruneUdEdgeSlice = new Uint8Array(buf, pUS, 40320 * 24);
+    pruneCornerEdge3 = new Uint8Array(buf, pCE, 40320 * 336);
+    pruneUdEdgeCorner3 = new Uint8Array(buf, pUC, 40320 * 336);
+    cornerMin = new Uint8Array(buf, pCM, 40320);
+    cornerReach = new Uint8Array(buf, pCR, 40320 * 17);
+    e5Move = new Uint32Array(buf, pE5, E5_STATES * 18);
+    e5Reach = new Uint8Array(buf, pER, E5_STATES * 17);
+    c3Move18 = new Uint16Array(buf, pC3, 336 * 18);
+    e3wMove = new Uint16Array(buf, pE3w, E3W_STATES * 18);
+    jointReach = new Uint8Array(buf, pJR, 336 * E3W_STATES * 17);
+    ehKeys = new Uint32Array(buf, pEhK, EH_CAP);
+    ehDist = new Uint8Array(buf, pEhD, EH_CAP);
+    p2Keys32V = new Uint32Array(buf, pp2K, P2_CAP);
+    p2TagV = new Uint8Array(buf, pp2T, P2_CAP);
+    p2Parent = new Uint32Array(buf, pp2Par, P2_CAP);
+    p2Move = new Uint8Array(buf, pp2Mov, P2_CAP);
+    p2Dist = new Uint8Array(buf, pp2Dis, P2_CAP);
+    return true;
+  } catch (e) {
+    wasm = null;
+    return false;
+  }
+}
+function jsBuildAll() {
+  pruneTwistSlice = new Uint8Array(2187 * 495).fill(255);
+  pruneFlipSlice = new Uint8Array(2048 * 495).fill(255);
+  pruneTwistFlip = new Uint8Array(2187 * 2048).fill(255);
+  pruneCornerSlice = new Uint8Array(40320 * 24).fill(255);
+  pruneUdEdgeSlice = new Uint8Array(40320 * 24).fill(255);
+  pruneCornerEdge3 = new Uint8Array(40320 * 336).fill(255);
+  pruneUdEdgeCorner3 = new Uint8Array(40320 * 336).fill(255);
+  cornerMin = new Uint8Array(40320);
+  cornerReach = new Uint8Array(40320 * 17);
+  e5Move = new Uint32Array(E5_STATES * 18);
+  e5Reach = new Uint8Array(E5_STATES * 17);
+  c3Move18 = new Uint16Array(336 * 18);
+  e3wMove = new Uint16Array(E3W_STATES * 18);
+  jointReach = new Uint8Array(336 * E3W_STATES * 17);
+  ehKeys = new Uint32Array(EH_CAP);
+  ehDist = new Uint8Array(EH_CAP);
+  p2Keys = new Float64Array(P2_CAP).fill(-1);
+  p2Parent = new Uint32Array(P2_CAP);
+  p2Move = new Uint8Array(P2_CAP);
+  p2Dist = new Uint8Array(P2_CAP);
+  buildPruningTables();
+  buildPhase2Table();
+  buildCornerReach();
+  buildEdge5();
+  buildJointReach();
+  buildExactH1();
+}
+function wasmStats(si) {
+  const p = wasm.slot_stats(si);
+  const dv = new DataView(wasmMem.buffer);
+  return {
+    done: dv.getInt32(p, true) !== 0,
+    minLeafBound: dv.getInt32(p + 4, true),
+    goodLeaves: dv.getInt32(p + 8, true),
+    spent: dv.getUint32(p + 12, true) + dv.getUint32(p + 16, true) * 4294967296,
+  };
+}
+function tryPhase2Into(holder, p1, cp, ep, sp, e3, c3, h) {
+  let bestLen = Math.min(holder.bestLen, holder.capLen);
+  const p2 = phase2SolveBB(cp, ep, sp, e3, c3, bestLen - p1.length, -1);
+  if (p2) {
+    const combined = simplify(p1.concat(p2));
+    if (combined.length < holder.bestLen) { holder.best = combined; holder.bestLen = combined.length; }
+  }
+  bestLen = Math.min(holder.bestLen, holder.capLen);
+  if (p1.length > 0 && !(p2 && p2.length > 0 && faceOf(p2[0]) === faceOf(p1[p1.length - 1]))) {
+    const p2b = phase2SolveBB(cp, ep, sp, e3, c3, bestLen - p1.length + 1, faceOf(p1[p1.length - 1]));
+    if (p2b) {
+      const combined = simplify(p1.concat(p2b));
+      if (combined.length < holder.bestLen) { holder.best = combined; holder.bestLen = combined.length; }
+    }
+  }
+  bestLen = Math.min(holder.bestLen, holder.capLen);
+  if (p1.length > 0) {
+    const lf = faceOf(p1[p1.length - 1]);
+    const opp = lf < 3 ? lf + 3 : lf - 3;
+    if (!(p2 && p2.length > 1 && faceOf(p2[0]) === opp && faceOf(p2[1]) === lf)) {
+      const p2c = phase2SolveBB(cp, ep, sp, e3, c3, bestLen - p1.length + 1, opp);
+      if (p2c) {
+        const combined = simplify(p1.concat(p2c));
+        if (combined.length < holder.bestLen) { holder.best = combined; holder.bestLen = combined.length; }
+      }
+    }
+  }
+}
+function stepVariantWasm(r, v, L1, allowance) {
+  if (!v.slots) v.slots = {};
+  if (!v.holder) v.holder = { best: v.sol, bestLen: v.sol.length, capLen: r.best.length };
+  v.holder.capLen = r.best.length;
+  let si = v.slots[L1];
+  if (si === undefined) {
+    si = nextSlot++;
+    v.slots[L1] = si;
+    const cube = v.vcube;
+    const u8 = new Uint8Array(wasmMem.buffer);
+    for (let i = 0; i < 8; i++) u8[wasmScratch + i] = cube.cp[i];
+    for (let i = 0; i < 12; i++) u8[wasmScratch + 64 + i] = cube.ep[i];
+    const tw = twistOf(cube), fl = flipOf(cube), sl = sliceOf(cube);
+    wasm.create_search(si, L1, tw, fl, sl, cornerPermOf(cube), e5Of(cube),
+      partialRank3(cube.cp), e3wOfEp(cube.ep), h1(tw, fl, sl), wasmScratch, wasmScratch + 64, v.holder.bestLen);
+  }
+  let nodes = 0;
+  const capLen0 = r.best.length;
+  const dv = new DataView(wasmMem.buffer);
+  const lp = wasm.leaf_ptr();
+  while (nodes < allowance) {
+    wasm.set_best(si, v.holder.bestLen, r.best.length);
+    const spentNow = wasm.step_search(si, allowance - nodes, r.best.length);
+    nodes += spentNow;
+    const lc = wasm.leaf_count();
+    for (let i = 0; i < lc; i++) {
+      const base = lp + i * 30;
+      const p1 = [];
+      for (let j = 0; j < L1; j++) p1.push(dv.getUint8(base + j));
+      const cp = dv.getUint16(base + 18, true), ep = dv.getUint16(base + 20, true);
+      const e3 = dv.getUint16(base + 22, true), c3 = dv.getUint16(base + 24, true);
+      const sp = dv.getUint8(base + 26), h = dv.getUint8(base + 27);
+      tryPhase2Into(v.holder, p1, cp, ep, sp, e3, c3, h);
+    }
+    v.holder.capLen = r.best.length;
+    if (lc === 0 || spentNow === 0) break;
+    if (v.holder.bestLen < capLen0) break;
+    if (wasmStats(si).done) break;
+  }
+  const stats = wasmStats(si);
+  if (!v.ls) v.ls = {};
+  v.ls[L1] = { done: stats.done, minLeafBound: stats.minLeafBound, goodLeaves: stats.goodLeaves, spent: stats.spent };
+  if (stats.minLeafBound < v.minLeafBound) v.minLeafBound = stats.minLeafBound;
+  if (v.holder.bestLen < v.sol.length) {
+    v.sol = v.holder.best;
+    const mapped = mapBackVariant(r.cube, v);
+    if (mapped) {
+      v.mappedLen = mapped.length;
+      if (mapped.length < r.best.length) r.best = mapped;
+    }
+  }
+  return nodes;
+}
+// IDA* with pattern-database bounds: escapes the two-phase restriction on
+// cubes whose best two-phase solution is still long.
+function runIda(r, budget) {
+  const si = idaSlotNext++;
+  const u8 = new Uint8Array(wasmMem.buffer);
+  const c = r.cube;
+  for (let i = 0; i < 8; i++) { u8[wasmScratch + i] = c.cp[i]; u8[wasmScratch + 8 + i] = c.co[i]; }
+  for (let i = 0; i < 12; i++) { u8[wasmScratch + 16 + i] = c.ep[i]; u8[wasmScratch + 28 + i] = c.eo[i]; }
+  wasm.create_ida(si, wasmScratch, r.best.length);
+  const dv = new DataView(wasmMem.buffer);
+  // IDA* only pays off when the pattern-database bound is already close
+  // to the incumbent; with a wide gap the tree explodes before reaching
+  // a better solution.
+  const rootBound = dv.getInt32(wasm.ida_stats(si) + 24, true);
+  if (r.best.length - rootBound > 6) return 0;
+  let spent = 0;
+  while (spent < budget) {
+    const n = wasm.step_ida(si, Math.min(1000000, budget - spent));
+    spent += n;
+    const sp = wasm.ida_stats(si);
+    const done = dv.getInt32(sp, true) !== 0;
+    const found = dv.getInt32(sp + 4, true) !== 0;
+    if (found) {
+      const lp = wasm.ida_sol_ptr();
+      const len = dv.getInt32(lp, true);
+      const sol = [];
+      for (let i = 0; i < len; i++) sol.push(dv.getInt32(lp + 4 + i * 4, true));
+      if (len < r.best.length) r.best = sol;
+      break;
+    }
+    if (done || n === 0) break;
+  }
+  return spent;
+}
+
 function stepVariant(r, v, L1, allowance) {
+  if (wasm) return stepVariantWasm(r, v, L1, allowance);
   if (!v.ls) v.ls = {};
   let st = v.ls[L1];
   if (!st) { st = createLevelSearch(v.vcube, v.sol, L1); v.ls[L1] = st; }
@@ -1368,11 +1757,34 @@ for (const r of results.values()) {
 // tasks, re-sorted every round by cube hardness, then the task's best
 // leaf bound so far. Lengths 12 and 13 run first; length 14 and 15
 // follow for cubes still hard. Completed searches drop out.
-function allTasks(levels, minBest) {
+function cubeLB(r) {
+  let lb = 999;
+  for (const v of r.variants) if (v.minLeafBound < lb) lb = v.minLeafBound;
+  return lb;
+}
+// Score gain of shortening a solution from m to m-1 moves, at par 15 (the
+// middle of the 14..16 par range; par itself is not observable).
+function moveGain(m) {
+  const pts = (x) => 200 + 800 * Math.min(1, (15 / x) ** 2);
+  return pts(m - 1) - pts(m);
+}
+function cubePriority(r) {
+  const gap = r.best.length - cubeLB(r);
+  const gapW = gap >= 2 ? 1 : gap === 1 ? 0.7 : 0.5;
+  const hardW = r.best.length >= 20 ? 1.6 : r.best.length >= 19 ? 1.3 : 1;
+  return moveGain(r.best.length) * gapW * hardW;
+}
+// A variant is worth deep budget only while its best leaf bound can still
+// beat the cube's current solution (slack allows one bound step of doubt).
+function variantWorthy(v, r, slack) {
+  return v.minLeafBound <= r.best.length - 1 + slack;
+}
+function allTasks(levels, cubeFilter, slack) {
   const tasks = [];
   for (const r of results.values()) {
-    if (r.best.length < minBest) continue;
+    if (r.best.length === 0 || !cubeFilter(r)) continue;
     for (const v of r.variants) {
+      if (!variantWorthy(v, r, slack)) continue;
       for (const L1 of levels) {
         if (L1 >= Math.max(9, h1Start(v))) tasks.push({ r, v, L1 });
       }
@@ -1403,11 +1815,54 @@ function runExploit(tasks, pool, slice) {
   }
   return pool;
 }
-let poolLeft = runExploit(allTasks([12, 13], 16), POOL_B, 1000000);
-poolLeft = runExploit(allTasks([13, 14], 17), POOL_C + poolLeft, 1000000);
-poolLeft = runExploit(allTasks([14, 15], 18), POOL_D + poolLeft, 1000000);
-poolLeft = runExploit(allTasks([14], 19), POOL_F + poolLeft, 2000000);
-runExploit(allTasks([15, 16], 19), POOL_E + poolLeft, 1000000);
+// Deep-tree cost grows roughly tenfold per level, so the finished L13
+// tree size predicts the L14/L15 cost. Rank deep tasks by expected score
+// gain per predicted million nodes; variants that already produced good
+// L13 leaves convert deep trees at a higher rate and are weighted up.
+function deepKey(t) {
+  const l13 = t.v.ls && t.v.ls[13] ? t.v.ls[13].spent : 500000;
+  const gl13 = t.v.ls && t.v.ls[13] ? t.v.ls[13].goodLeaves : 0;
+  const predicted = Math.max(1, l13 / 500000) * (t.L1 === 15 ? 8 : 1);
+  const signal = 1 + 0.5 * Math.min(gl13, 4);
+  return [-(cubePriority(t.r) * signal / predicted), t.v.minLeafBound, t.L1];
+}
+// Sequential completion: deep trees only pay off when finished, so spend
+// on one task at a time (re-ranking after each) instead of round-robin.
+function runSequential(tasks, pool, perTaskCap) {
+  while (pool > 0) {
+    tasks.sort((a, b) => {
+      const ka = deepKey(a), kb = deepKey(b);
+      return (ka[0] - kb[0]) || (ka[1] - kb[1]) || (ka[2] - kb[2]);
+    });
+    let acted = false;
+    for (const t of tasks) {
+      if (pool <= 0) break;
+      const { r, v, L1 } = t;
+      if (L1 > r.best.length) continue;
+      if (v.ls && v.ls[L1] && v.ls[L1].done) continue;
+      let spentTask = 0;
+      while (pool > 0 && spentTask < perTaskCap) {
+        const spent = stepVariant(r, v, L1, Math.min(1000000, pool, perTaskCap - spentTask));
+        if (spent <= 0) break;
+        pool -= spent; spentTask += spent; acted = true;
+        if (v.ls[L1] && v.ls[L1].done) break;
+      }
+      if (acted) break;
+    }
+    if (!acted) break;
+  }
+  return pool;
+}
+const gapOf = (r) => r.best.length - cubeLB(r);
+// Strict level order with a probing pass first: short slices refresh every
+// variant's leaf bound, then completion slices go to the variants whose
+// refreshed bound actually beats their cube.
+let poolLeft = runExploit(allTasks([12, 13], (r) => gapOf(r) >= 1, 2), POOL_B, 2000000);
+poolLeft = runExploit(allTasks([13, 14], (r) => r.best.length >= 17 && gapOf(r) >= 1, 2), POOL_C + poolLeft, 2000000);
+poolLeft = runExploit(allTasks([14, 15], (r) => r.best.length >= 18 && gapOf(r) >= 1, 2), POOL_D + poolLeft, 1000000);
+poolLeft = runExploit(allTasks([14, 15, 16], (r) => r.best.length >= 19, 99), POOL_E + poolLeft, 2000000);
+poolLeft = runSequential(allTasks([14, 15, 16, 17], (r) => r.best.length >= 19, 99), POOL_F + poolLeft, 12000000);
+runSequential(allTasks([12, 13, 14, 15, 16, 17], () => true, 99), poolLeft, 12000000);
 for (const id of readdirSync(I).sort()) {
   const r = results.get(id);
   let text = '';
