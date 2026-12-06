@@ -6,10 +6,13 @@
 // distances. Phase-1 solutions are streamed by increasing length and each is
 // paired with a phase-2 search bounded by the best total so far, with
 // same-face merging at the junction; interior phase-1 nodes are also pruned
-// by phase-2-aware bounds (cornerReach). Six variants are tried: all
-// three choices of phase-1 axis by whole-cube rotation conjugation, each on
-// the cube and on its inverse. Later passes deepen phase 1 to lengths 13-14
-// on the hardest cubes from shared node pools. All tables are generated at
+// by phase-2-aware bounds (cornerReach and an edge-side reach table), and
+// children 6-8 moves from G1 are pruned by an exact phase-1 distance table
+// (BFS to depth 8, stored by UD-axis symmetry orbit). Six variants are tried:
+// all three choices of phase-1 axis by whole-cube rotation conjugation, each
+// on the cube and on its inverse. Resumable exact-length searches screen every
+// variant to phase-1 length 11, then shared node pools deepen lengths 12-16
+// on the hardest cubes, re-ranked each round by leaf bounds. All tables are
 // startup from the cubie model. Search is budgeted by node counts only,
 // never by the clock, so output is deterministic across runs.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -99,10 +102,18 @@ const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
 const BINOM = [];
 for (let n = 0; n <= 12; n++) { BINOM.push(new Array(13).fill(0)); BINOM[n][0] = 1; for (let k = 1; k <= n; k++) BINOM[n][k] = BINOM[n - 1][k - 1] + BINOM[n - 1][k]; }
 
+const POPCOUNT = new Uint8Array(256);
+for (let i = 1; i < 256; i++) POPCOUNT[i] = POPCOUNT[i >> 1] + (i & 1);
 function permRank(p) {
+  // Lehmer code via seen-bitmask popcounts (p values are a permutation of 0..n-1).
   const n = p.length;
-  let r = 0;
-  for (let i = 0; i < n; i++) { let cnt = 0; for (let j = i + 1; j < n; j++) if (p[j] < p[i]) cnt++; r += cnt * FACT[n - 1 - i]; }
+  let r = 0, seen = 0;
+  for (let i = 0; i < n; i++) {
+    const v = p[i];
+    const smaller = v - POPCOUNT[seen & ((1 << v) - 1)];
+    r += smaller * FACT[n - 1 - i];
+    seen |= 1 << v;
+  }
   return r;
 }
 function permDecode(r, n) {
@@ -261,20 +272,19 @@ function buildPartialMoves() {
 }
 
 function bfsPair(table, sizeA, sizeB, moveA, strideA, moveB, strideB, moveCount, startA, startB) {
-  table[startA * sizeB + startB] = 0;
-  // Pre-scale moveA by sizeB so the inner loop is one add per neighbour.
+  // Single preallocated queue with head/tail indices; level boundaries are
+  // tail snapshots. moveA is pre-scaled by sizeB so each neighbour is one add.
   const scaledA = new Uint32Array(moveA.length);
   for (let i = 0; i < moveA.length; i++) scaledA[i] = moveA[i] * sizeB;
-  let frontier = new Uint32Array(1024);
-  frontier[0] = startA * sizeB + startB;
-  let fLen = 1;
-  let d = 0;
-  while (fLen > 0) {
-    let next = new Uint32Array(Math.max(1024, fLen * 4));
-    let nLen = 0;
+  const queue = new Uint32Array(table.length);
+  const start = startA * sizeB + startB;
+  table[start] = 0;
+  queue[0] = start;
+  let head = 0, tail = 1, levelEnd = 1, d = 0;
+  while (head < tail) {
     const nd = d + 1;
-    for (let fi = 0; fi < fLen; fi++) {
-      const idx = frontier[fi];
+    while (head < levelEnd) {
+      const idx = queue[head++];
       const a = (idx / sizeB) | 0;
       const b = idx - a * sizeB;
       const aBase = a * strideA, bBase = b * strideB;
@@ -282,14 +292,11 @@ function bfsPair(table, sizeA, sizeB, moveA, strideA, moveB, strideB, moveCount,
         const nIdx = scaledA[aBase + mi] + moveB[bBase + mi];
         if (table[nIdx] === 255) {
           table[nIdx] = nd;
-          if (nLen === next.length) {
-            const grown = new Uint32Array(next.length * 2); grown.set(next); next = grown;
-          }
-          next[nLen++] = nIdx;
+          queue[tail++] = nIdx;
         }
       }
     }
-    frontier = next; fLen = nLen;
+    levelEnd = tail;
     d = nd;
   }
 }
@@ -300,15 +307,18 @@ function buildPruningTables() {
   bfsPair(pruneFlipSlice, 2048, 495, flipMove, 18, sliceMove, 18, 18, 0, SLICE_GOAL);
   bfsPair(pruneTwistFlip, 2187, 2048, twistMove, 18, flipMove, 18, 18, 0, 0);
   bfsPair(pruneCornerSlice, 40320, 24, cornerMove2, 10, slicePermMove, 10, 10, 0, 0);
-  for (let cp = 0; cp < 40320; cp++) {
-    let mn = 255;
-    for (let sp = 0; sp < 24; sp++) { const v = pruneCornerSlice[cp * 24 + sp]; if (v < mn) mn = v; }
-    cornerMin[cp] = mn;
-  }
-  bfsPair(pruneUdEdgeSlice, 40320, 24, udEdgeMove, 10, slicePermMove, 10, 10, 0, 0);
   buildPartialMoves();
   bfsPair(pruneCornerEdge3, 40320, 336, cornerMove2, 10, edge3Move, 10, 10, 0, 0);
+  bfsPair(pruneUdEdgeSlice, 40320, 24, udEdgeMove, 10, slicePermMove, 10, 10, 0, 0);
   bfsPair(pruneUdEdgeCorner3, 40320, 336, udEdgeMove, 10, corner3Move, 10, 10, 0, 0);
+  // cornerMin[cp]: strongest per-corner-perm phase-2 bound available without
+  // knowing the rest of the state: max of the mins over the paired coords.
+  for (let cp = 0; cp < 40320; cp++) {
+    let mnS = 255, mnE = 255;
+    for (let sp = 0; sp < 24; sp++) { const v = pruneCornerSlice[cp * 24 + sp]; if (v < mnS) mnS = v; }
+    for (let e3 = 0; e3 < 336; e3++) { const v = pruneCornerEdge3[cp * 336 + e3]; if (v < mnE) mnE = v; }
+    cornerMin[cp] = mnS > mnE ? mnS : mnE;
+  }
 }
 
 // ---- phase-2-aware phase-1 pruning tables ----
@@ -332,6 +342,231 @@ function buildCornerReach() {
     }
   }
 }
+// Edge-5 coordinate: positions and order of edges 0..4 among the 12 edge
+// positions (C(12,5) * 5! = 95040 states). Unlike the UD-edge permutation
+// it is closed under all 18 moves, so it supports a reach table like
+// cornerReach: e5Reach[e5*17+r] lower-bounds the phase-2 distance of any
+// G1 leaf reachable within r more phase-1 moves, from the edge side.
+const E5_STATES = 95040;
+const e5Move = new Uint32Array(E5_STATES * 18);
+const e5Reach = new Uint8Array(E5_STATES * 17);
+function e5OfEp(ep) {
+  let comb = 0, k = 0;
+  const order = [];
+  for (let i = 0; i < 12; i++) {
+    if (ep[i] < 5) { comb += BINOM[i][k + 1]; order.push(ep[i]); k++; }
+  }
+  return comb * 120 + permRank(order);
+}
+function e5Of(c) { return e5OfEp(c.ep); }
+function buildEdge5() {
+  // Move table: decode a representative edge arrangement per state.
+  for (let s = 0; s < E5_STATES; s++) {
+    const combRank = Math.floor(s / 120);
+    const perm = permDecode(s % 120, 5);
+    const pos = new Array(5);
+    let x = combRank;
+    for (let k = 5; k >= 1; k--) { let p = k - 1; while (BINOM[p + 1][k] <= x) p++; pos[k - 1] = p; x -= BINOM[p][k]; }
+    const ep = new Array(12);
+    let fill = 5;
+    for (let i = 0; i < 12; i++) {
+      const pi = pos.indexOf(i);
+      ep[i] = pi >= 0 ? perm[pi] : fill++;
+    }
+    for (let m = 0; m < 18; m++) {
+      const mv = MOVE[m];
+      const nep = new Array(12);
+      for (let to = 0; to < 12; to++) nep[to] = ep[mv.ep[to]];
+      e5Move[s * 18 + m] = e5OfEp(nep);
+    }
+  }
+  // e5Min: for each (udEdgePerm, slicePerm) the phase-2 bound is
+  // max(pruneUdEdgeSlice, min over corner3 of pruneUdEdgeCorner3); e5Min
+  // minimises that over all full edge states projecting to the e5 state.
+  const edgeMin3 = new Uint8Array(40320);
+  for (let ep = 0; ep < 40320; ep++) {
+    let mn = 255;
+    for (let c3 = 0; c3 < 336; c3++) { const v = pruneUdEdgeCorner3[ep * 336 + c3]; if (v < mn) mn = v; }
+    edgeMin3[ep] = mn;
+  }
+  const e5Min = new Uint8Array(E5_STATES).fill(255);
+  const epFull = new Array(12);
+  for (let ep = 0; ep < 40320; ep++) {
+    const p8 = permDecode(ep, 8);
+    for (let i = 0; i < 8; i++) epFull[i] = p8[i];
+    const base = edgeMin3[ep];
+    for (let sp = 0; sp < 24; sp++) {
+      const p4 = permDecode(sp, 4);
+      for (let i = 0; i < 4; i++) epFull[8 + i] = p4[i] + 8;
+      const b = pruneUdEdgeSlice[ep * 24 + sp];
+      const bound = b > base ? b : base;
+      const e5 = e5OfEp(epFull);
+      if (bound < e5Min[e5]) e5Min[e5] = bound;
+    }
+  }
+  for (let s = 0; s < E5_STATES; s++) e5Reach[s * 17] = e5Min[s];
+  for (let r = 1; r <= 16; r++) {
+    for (let s = 0; s < E5_STATES; s++) {
+      let mn = e5Reach[s * 17 + r - 1];
+      if (mn > 0) {
+        const base = s * 18;
+        for (let m = 0; m < 18; m++) {
+          const v = e5Reach[e5Move[base + m] * 17 + r - 1];
+          if (v < mn) { mn = v; if (mn === 0) break; }
+        }
+      }
+      e5Reach[s * 17 + r] = mn;
+    }
+  }
+}
+// Exact phase-1 distances: BFS from the G1 goal in (twist, flip, slice)
+// space to depth 8 (~103M states, 8.6M symmetry orbits). The pair pruning
+// tables underestimate the true distance by 1-4 at mid-depths; exact
+// distances prune every child with rem in {6,7,8} precisely, which cuts
+// deep phase-1 trees several-fold. Distances are invariant under the 16
+// symmetries of the UD axis, so states are stored by symmetry orbit in an
+// open-addressing hash: canonicalise the coordinate triple under all 16
+// symmetries (conjugate tables), then probe.
+const EH_DEPTH = 8;
+const EH_APPLY = 8;
+const EH_CAP = 1 << 24;
+const EH_MASK = EH_CAP - 1;
+const ehKeys = new Uint32Array(EH_CAP);
+const ehDist = new Uint8Array(EH_CAP);
+const twistConj = new Uint16Array(2187 * 16);
+const flipConj = new Uint16Array(2048 * 16);
+const flipCorr = new Uint16Array(495 * 16);
+const sliceConj = new Uint16Array(495 * 16);
+function toFacelets(c) {
+  const out = new Array(54);
+  for (let f = 0; f < 6; f++) out[f * 9 + 4] = FACES[f];
+  for (let i = 0; i < 8; i++) {
+    const col = CORNER_COLOR[c.cp[i]];
+    for (let k = 0; k < 3; k++) out[CORNER_FACELET[i][(c.co[i] + k) % 3]] = col[k];
+  }
+  for (let i = 0; i < 12; i++) {
+    const col = EDGE_COLOR[c.ep[i]];
+    out[EDGE_FACELET[i][c.eo[i]]] = col[0];
+    out[EDGE_FACELET[i][1 - c.eo[i]]] = col[1];
+  }
+  return out.join('');
+}
+function buildSymmetries() {
+  const syms = [];
+  for (const sy of [1, -1]) for (const [xx, xz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) for (const sz of [1, -1]) {
+    const xImg = [xx, 0, xz], yImg = [0, sy, 0];
+    const cross = [xImg[1] * yImg[2] - xImg[2] * yImg[1], xImg[2] * yImg[0] - xImg[0] * yImg[2], xImg[0] * yImg[1] - xImg[1] * yImg[0]];
+    const zImg = cross.map((v) => v * sz);
+    const rot = ([x, y, z]) => [xImg[0] * x + yImg[0] * y + zImg[0] * z, xImg[1] * x + yImg[1] * y + zImg[1] * z, xImg[2] * x + yImg[2] * y + zImg[2] * z];
+    const rotInv = ([x, y, z]) => [xImg[0] * x + xImg[1] * y + xImg[2] * z, yImg[0] * x + yImg[1] * y + yImg[2] * z, zImg[0] * x + zImg[1] * y + zImg[2] * z];
+    syms.push(buildRotation(rot, rotInv));
+  }
+  return syms;
+}
+function buildConjTables() {
+  const syms = buildSymmetries();
+  const conjCube = (c, sym) => parseFacelets(rotateString(toFacelets(c), sym));
+  for (let t = 0; t < 2187; t++) {
+    const c = identityCube();
+    let x = t, sum = 0;
+    for (let i = 0; i < 7; i++) { c.co[i] = x % 3; sum += c.co[i]; x = Math.floor(x / 3); }
+    c.co[7] = (3 - (sum % 3)) % 3;
+    for (let s = 0; s < 16; s++) twistConj[t * 16 + s] = twistOf(conjCube(c, syms[s]));
+  }
+  for (let t = 0; t < 2048; t++) {
+    const c = identityCube();
+    let sum = 0;
+    for (let i = 0; i < 11; i++) { c.eo[i] = (t >> i) & 1; sum += c.eo[i]; }
+    c.eo[11] = sum % 2;
+    for (let s = 0; s < 16; s++) flipConj[t * 16 + s] = flipOf(conjCube(c, syms[s]));
+  }
+  for (let t = 0; t < 2187; t++) {
+    let mv = Infinity, mask = 0;
+    for (let s = 0; s < 16; s++) {
+      const v = twistConj[t * 16 + s];
+      if (v < mv) { mv = v; mask = 1 << s; } else if (v === mv) mask |= 1 << s;
+    }
+    twistMinVal[t] = mv; twistMinMask[t] = mask;
+  }
+  for (let t = 0; t < 495; t++) {
+    const c = identityCube();
+    let r = t; const pos = new Array(4);
+    for (let k = 4; k >= 1; k--) { let p = k - 1; while (BINOM[p + 1][k] <= r) p++; pos[k - 1] = p; r -= BINOM[p][k]; }
+    const inSlice = new Set(pos);
+    let nextUd = 0;
+    for (let i = 0; i < 12; i++) c.ep[i] = inSlice.has(i) ? 8 + pos.indexOf(i) : nextUd++;
+    for (let s = 0; s < 16; s++) {
+      const cc = conjCube(c, syms[s]);
+      sliceConj[t * 16 + s] = sliceOf(cc);
+      // Edge orientation reference swaps FB/LR under some symmetries, so the
+      // conjugated flip also depends on where the slice edges sit:
+      // flip'(fl, sl, s) = flipConj[fl][s] XOR flipCorr[sl][s].
+      flipCorr[t * 16 + s] = flipOf(cc) ^ flipConj[s];
+    }
+  }
+}
+const twistMinVal = new Uint16Array(2187);
+const twistMinMask = new Uint16Array(2187);
+function canonKey(tw, fl, sl) {
+  const base = twistMinVal[tw] * 2048;
+  const flB = fl * 16, slB = sl * 16;
+  let mask = twistMinMask[tw];
+  let mn = Infinity;
+  while (mask) {
+    const s = 31 - Math.clz32(mask & -mask);
+    const k = (base + (flipConj[flB + s] ^ flipCorr[slB + s])) * 495 + sliceConj[slB + s];
+    if (k < mn) mn = k;
+    mask &= mask - 1;
+  }
+  return mn;
+}
+function exactDist(tw, fl, sl) {
+  const k = canonKey(tw, fl, sl);
+  let i = (Math.imul(k, 2654435761) >>> 0) & EH_MASK;
+  while (true) {
+    const kk = ehKeys[i];
+    if (kk === k + 1) return ehDist[i];
+    if (kk === 0) return 99;
+    i = (i + 1) & EH_MASK;
+  }
+}
+function buildExactH1() {
+  const ehKeyOf = (tw, fl, sl) => (tw * 2048 + fl) * 495 + sl;
+  // BFS over symmetry orbits: each orbit stored once (canonical key -> dist),
+  // frontier holds one representative state per orbit.
+  let reps = new Uint32Array(1 << 20);
+  let repLen = 0;
+  const ehInsert = (tw, fl, sl, d) => {
+    const k = canonKey(tw, fl, sl);
+    let i = (Math.imul(k, 2654435761) >>> 0) & EH_MASK;
+    while (ehKeys[i] !== 0) {
+      if (ehKeys[i] === k + 1) return false;
+      i = (i + 1) & EH_MASK;
+    }
+    ehKeys[i] = k + 1; ehDist[i] = d;
+    return true;
+  };
+  ehInsert(0, 0, SLICE_GOAL, 0);
+  reps[repLen++] = ehKeyOf(0, 0, SLICE_GOAL);
+  let fStart = 0;
+  for (let d = 1; d <= EH_DEPTH; d++) {
+    const fEnd = repLen;
+    for (let fi = fStart; fi < fEnd; fi++) {
+      const k = reps[fi];
+      const sl = k % 495, tmp = (k - sl) / 495, fl = tmp % 2048, tw = (tmp - fl) / 2048;
+      const twB = tw * 18, flB = fl * 18, slB = sl * 18;
+      for (let m = 0; m < 18; m++) {
+        const ntw = twistMove[twB + m], nfl = flipMove[flB + m], nsl = sliceMove[slB + m];
+        if (ehInsert(ntw, nfl, nsl, d)) {
+          if (repLen === reps.length) { const g = new Uint32Array(reps.length * 2); g.set(reps); reps = g; }
+          reps[repLen++] = ehKeyOf(ntw, nfl, nsl);
+        }
+      }
+    }
+    fStart = fEnd;
+  }
+}
+
 // ---------------------------------------------------------------- search
 function faceOf(m) { return Math.floor(m / 3); }
 function moveAllowed(m, prevFace) {
@@ -401,7 +636,7 @@ const P2_CAP = 1 << 23;
 const P2_MASK = P2_CAP - 1;
 const P2_DEPTH = 8;
 const p2Keys = new Float64Array(P2_CAP).fill(-1);
-const p2Parent = new Float64Array(P2_CAP);
+const p2Parent = new Uint32Array(P2_CAP); // parent slot index (root: itself)
 const p2Move = new Uint8Array(P2_CAP);
 const p2Dist = new Uint8Array(P2_CAP);
 let p2Count = 0;
@@ -420,29 +655,32 @@ function p2Find(key) {
     i = (i + 1) & P2_MASK;
   }
 }
-function p2Insert(key, parent, move, dist) {
+function p2Insert(key, parentIdx, move, dist) {
   let i = p2Hash(key);
   while (p2Keys[i] !== -1) {
-    if (p2Keys[i] === key) return false;
+    if (p2Keys[i] === key) return -1;
     i = (i + 1) & P2_MASK;
   }
-  p2Keys[i] = key; p2Parent[i] = parent; p2Move[i] = move; p2Dist[i] = dist;
+  p2Keys[i] = key; p2Parent[i] = parentIdx; p2Move[i] = move; p2Dist[i] = dist;
   p2Count++;
-  return true;
+  return i;
 }
 function buildPhase2Table() {
-  p2Insert(0, -1, 0, 0);
-  let frontier = [0];
+  const root = p2Insert(0, 0, 0, 0);
+  p2Parent[root] = root;
+  let frontier = [root];
   for (let d = 0; d < P2_DEPTH; d++) {
     const next = [];
-    for (const key of frontier) {
+    for (const idx of frontier) {
+      const key = p2Keys[idx];
       const sp = key % 24;
       const tmp = Math.floor(key / 24);
       const ep = tmp % 40320;
       const cp = Math.floor(tmp / 40320);
       for (let mi = 0; mi < 10; mi++) {
         const nkey = (cornerMove2[cp * 10 + mi] * 40320 + udEdgeMove[ep * 10 + mi]) * 24 + slicePermMove[sp * 10 + mi];
-        if (p2Insert(nkey, key, mi, d + 1)) next.push(nkey);
+        const ni = p2Insert(nkey, idx, mi, d + 1);
+        if (ni >= 0) next.push(ni);
       }
     }
     frontier = next;
@@ -451,11 +689,10 @@ function buildPhase2Table() {
 function invMove(m) { return faceOf(m) * 3 + [2, 1, 0][m % 3]; }
 function p2Path(key) {
   const moves = [];
-  let k = key;
-  while (k !== 0) {
-    const i = p2Find(k);
+  let i = p2Find(key);
+  while (p2Keys[i] !== 0) {
     moves.push(invMove(PHASE2_MOVES[p2Move[i]]));
-    k = p2Parent[i];
+    i = p2Parent[i];
   }
   return moves;
 }
@@ -489,6 +726,7 @@ function phase2Solve(cp, ep, sp, e3, c3, limit, firstFace = -1) {
 // at most limit), or null.
 function phase2SolveBB(cp, ep, sp, e3, c3, limit, firstFace = -1) {
   nodeCap = p2nodes + PER_T_CAP * 2;
+  const capAtEntry = nodeCap;
   let best = null;
   let bestLen = limit + 1;
   const path = [];
@@ -730,9 +968,11 @@ function rotateString(s, rotation) {
   for (let i = 0; i < 54; i++) out[rotation.perm[i]] = FACES[rotation.colorMap[FACES.indexOf(s[i])]];
   return out.join('');
 }
-const POOL13 = 36000000;
-const POOL14 = 1000000;
-const POOL15 = 500000;
+const POOL_B = 16500000;
+const POOL_C = 7500000;
+const POOL_E = 3700000;
+const POOL_D = 3700000;
+const POOL_F = 3700000;
 
 // Improvement loop: stream phase-1 solutions by increasing length and pair
 // each G1 leaf with a bounded phase-2 search that must beat the best total
@@ -789,12 +1029,13 @@ function improve(cube, best, capLen = Infinity, maxPhase1 = MAX_PHASE1, levelCap
     }
   }
 
-  const orderBuf = [], twBuf = [], flBuf = [], slBuf = [], hBuf = [], cpBuf = [], srtBuf = [];
+  const orderBuf = [], twBuf = [], flBuf = [], slBuf = [], hBuf = [], cpBuf = [], srtBuf = [], e5Buf = [], kbBuf = [];
   for (let d = 0; d <= 18; d++) {
     orderBuf.push(new Int8Array(18));
     twBuf.push(new Int16Array(18)); flBuf.push(new Int16Array(18));
     slBuf.push(new Int16Array(18)); hBuf.push(new Int8Array(18));
     cpBuf.push(new Uint16Array(18)); srtBuf.push(new Int8Array(18));
+    e5Buf.push(new Int32Array(18)); kbBuf.push(new Int16Array(18));
   }
   const cntHv = new Int8Array(20), posHv = new Int8Array(20);
   let levelStartNodes = 0;
@@ -804,11 +1045,12 @@ function improve(cube, best, capLen = Infinity, maxPhase1 = MAX_PHASE1, levelCap
   // so improvements tighten the bounds for the rest of the level. Interior
   // nodes are pruned by phase-2-aware bounds (cornerReach). Moves are
   // ordered by child phase-1 heuristic.
-  function searchDfs(tw, fl, sl, cp, depth, limit, prevFace, hv) {
+  function searchDfs(tw, fl, sl, cp, e5, depth, limit, prevFace, hv) {
     if (stop) return;
     if (++nodes > nodeBudget) { stop = true; return; }
     if (depth === limit) {
-      if (hv === 0 && limit + cornerMin[cp] - 1 < bestLen) {
+      const leafBound = cornerMin[cp] > e5Reach[e5 * 17] ? cornerMin[cp] : e5Reach[e5 * 17];
+      if (hv === 0 && limit + leafBound - 1 < bestLen) {
         const [h, p1, lcp, lep, lsp, le3, lc3] = leafCoords();
         if (limit + h - 1 < lastMinLeafBound) lastMinLeafBound = limit + h - 1;
         if (limit + h - 1 < bestLen) tryPhase2(p1, lcp, lep, lsp, le3, lc3);
@@ -817,11 +1059,14 @@ function improve(cube, best, capLen = Infinity, maxPhase1 = MAX_PHASE1, levelCap
     }
     if (hv > limit - depth) return;
     const rem0 = limit - depth;
-    if (limit + cornerReach[cp * 17 + (rem0 < 16 ? rem0 : 16)] - 1 >= bestLen) return;
-    const ob = orderBuf[depth], tb = twBuf[depth], fb = flBuf[depth], sb = slBuf[depth], hb = hBuf[depth], cb = cpBuf[depth], srt = srtBuf[depth];
+    const rem0c = rem0 < 16 ? rem0 : 16;
+    const reachBound = cornerReach[cp * 17 + rem0c] > e5Reach[e5 * 17 + rem0c] ? cornerReach[cp * 17 + rem0c] : e5Reach[e5 * 17 + rem0c];
+    if (limit + reachBound - 1 >= bestLen) return;
+    const ob = orderBuf[depth], tb = twBuf[depth], fb = flBuf[depth], sb = slBuf[depth], hb = hBuf[depth], cb = cpBuf[depth], srt = srtBuf[depth], eb = e5Buf[depth], kb = kbBuf[depth];
     const rem = limit - depth - 1;
+    const remc = rem < 16 ? rem : 16;
     let cnt = 0;
-    const twB = tw * 18, flB = fl * 18, slB = sl * 18, cpB = cp * 18;
+    const twB = tw * 18, flB = fl * 18, slB = sl * 18, cpB = cp * 18, e5B = e5 * 18;
     const allow = ALLOWED[prevFace + 1];
     const allowLen = ALLOWED_LEN[prevFace + 1];
     for (let ai = 0; ai < allowLen; ai++) {
@@ -831,32 +1076,52 @@ function improve(cube, best, capLen = Infinity, maxPhase1 = MAX_PHASE1, levelCap
       if (ts > rem) continue;
       const fs = pruneFlipSlice[nfl * 495 + nsl];
       if (fs > rem) continue;
-      const tf = pruneTwistFlip[ntw * 2048 + nfl];
-      if (tf > rem) continue;
-      const ch = ts > fs ? (ts > tf ? ts : tf) : (fs > tf ? fs : tf);
-      ob[cnt] = m; tb[cnt] = ntw; fb[cnt] = nfl; sb[cnt] = nsl; hb[cnt] = ch; cb[cnt] = cornerMove[cpB + m];
+      let ch = ts > fs ? ts : fs;
+      if (!(rem >= 6 && rem <= EH_APPLY && ch >= rem - 1)) {
+        const tf = pruneTwistFlip[ntw * 2048 + nfl];
+        if (tf > rem) continue;
+        if (tf > ch) ch = tf;
+      }
+          if (rem >= 6 && rem <= EH_APPLY && ch >= rem - 1) {
+            const flB2 = nfl * 16, slB2 = nsl * 16, base2 = twistMinVal[ntw] * 2048;
+            let mask2 = twistMinMask[ntw], ck = Infinity;
+            while (mask2) { const s2 = 31 - Math.clz32(mask2 & -mask2); const kk = (base2 + (flipConj[flB2 + s2] ^ flipCorr[slB2 + s2])) * 495 + sliceConj[slB2 + s2]; if (kk < ck) ck = kk; mask2 &= mask2 - 1; }
+            let ii = (Math.imul(ck, 2654435761) >>> 0) & EH_MASK, ed = 99;
+            while (true) { const kkk = ehKeys[ii]; if (kkk === ck + 1) { ed = ehDist[ii]; break; } if (kkk === 0) break; ii = (ii + 1) & EH_MASK; }
+            if (ed > rem) continue;
+            ch = ed;
+          }
+                
+      const ncp = cornerMove[cpB + m], ne5 = e5Move[e5B + m];
+      let est = cornerReach[ncp * 17 + remc];
+      if (limit + est - 1 >= bestLen) continue;
+      { const e5r = e5Reach[ne5 * 17 + remc]; if (e5r > est) est = e5r; }
+      if (limit + est - 1 >= bestLen) continue;
+      ob[cnt] = m; tb[cnt] = ntw; fb[cnt] = nfl; sb[cnt] = nsl; hb[cnt] = ch; cb[cnt] = ncp; eb[cnt] = ne5;
+      kb[cnt] = est * 32 + ch;
       cnt++;
     }
     for (let i = 0; i < cnt; i++) srt[i] = i;
     for (let i = 1; i < cnt; i++) {
-      const key = srt[i], kv = hb[key];
+      const key = srt[i], kv = kb[key];
       let j = i - 1;
-      while (j >= 0 && hb[srt[j]] > kv) { srt[j + 1] = srt[j]; j--; }
+      while (j >= 0 && kb[srt[j]] > kv) { srt[j + 1] = srt[j]; j--; }
       srt[j + 1] = key;
     }
     for (let i = 0; i < cnt; i++) {
       const ci = srt[i];
       path.push(ob[ci]);
-      searchDfs(tb[ci], fb[ci], sb[ci], cb[ci], depth + 1, limit, FACE_OF[ob[ci]], hb[ci]);
+      searchDfs(tb[ci], fb[ci], sb[ci], cb[ci], eb[ci], depth + 1, limit, FACE_OF[ob[ci]], hb[ci]);
       path.pop();
       if (stop || nodes - levelStartNodes > levelCap) return;
     }
   }
 
   const cp0 = cornerPermOf(cube);
+  const e50 = e5Of(cube);
   for (let L1 = Math.max(startL1, minPhase1); L1 <= maxPhase1 && L1 < bestLen && !stop; L1++) {
     levelStartNodes = nodes;
-    searchDfs(tw, fl, sl, cp0, 0, L1, -1, startL1);
+    searchDfs(tw, fl, sl, cp0, e50, 0, L1, -1, startL1);
   }
   return best;
 }
@@ -866,21 +1131,22 @@ function improve(cube, best, capLen = Infinity, maxPhase1 = MAX_PHASE1, levelCap
 // without re-exploring nodes. Used by the deep passes to screen variants
 // cheaply and then spend the pool only where leaf bounds look promising.
 function createLevelSearch(cube, best, L1) {
-  const obA = [], tbA = [], fbA = [], sbA = [], hbA = [], cbA = [], srtA = [];
+  const obA = [], tbA = [], fbA = [], sbA = [], hbA = [], cbA = [], srtA = [], ebA = [], kbA = [];
   for (let d = 0; d <= L1; d++) {
     obA.push(new Int8Array(18)); tbA.push(new Int16Array(18)); fbA.push(new Int16Array(18));
     sbA.push(new Int16Array(18)); hbA.push(new Int8Array(18)); cbA.push(new Uint16Array(18)); srtA.push(new Int8Array(18));
+    ebA.push(new Int32Array(18)); kbA.push(new Int16Array(18));
   }
   const st = {
     cube, L1, depth: 0, path: [], done: false,
-    best, bestLen: best.length, capLen: Infinity, minLeafBound: 999,
+    best, bestLen: best.length, capLen: Infinity, minLeafBound: 999, goodLeaves: 0, spent: 0,
     fTw: new Int32Array(20), fFl: new Int32Array(20), fSl: new Int32Array(20),
-    fCp: new Int32Array(20), fHv: new Int32Array(20), fPf: new Int32Array(20),
+    fCp: new Int32Array(20), fHv: new Int32Array(20), fPf: new Int32Array(20), fE5: new Int32Array(20),
     fCnt: new Int32Array(20), fNext: new Int32Array(20),
-    obA, tbA, fbA, sbA, hbA, cbA, srtA,
+    obA, tbA, fbA, sbA, hbA, cbA, srtA, ebA, kbA,
   };
   st.fTw[0] = twistOf(cube); st.fFl[0] = flipOf(cube); st.fSl[0] = sliceOf(cube);
-  st.fCp[0] = cornerPermOf(cube); st.fHv[0] = h1(st.fTw[0], st.fFl[0], st.fSl[0]); st.fPf[0] = -1;
+  st.fCp[0] = cornerPermOf(cube); st.fHv[0] = h1(st.fTw[0], st.fFl[0], st.fSl[0]); st.fPf[0] = -1; st.fE5[0] = e5Of(cube);
   st.fCnt[0] = -1; st.fNext[0] = 0;
   return st;
 }
@@ -891,8 +1157,8 @@ function levelSearchStep(st, allowance, capLen) {
   nodes = 0;
   nodeBudget = allowance;
   const cube = st.cube, L1 = st.L1, path = st.path;
-  const fTw = st.fTw, fFl = st.fFl, fSl = st.fSl, fCp = st.fCp, fHv = st.fHv, fPf = st.fPf, fCnt = st.fCnt, fNext = st.fNext;
-  const obA = st.obA, tbA = st.tbA, fbA = st.fbA, sbA = st.sbA, hbA = st.hbA, cbA = st.cbA, srtA = st.srtA;
+  const fTw = st.fTw, fFl = st.fFl, fSl = st.fSl, fCp = st.fCp, fHv = st.fHv, fPf = st.fPf, fCnt = st.fCnt, fNext = st.fNext, fE5 = st.fE5;
+  const obA = st.obA, tbA = st.tbA, fbA = st.fbA, sbA = st.sbA, hbA = st.hbA, cbA = st.cbA, srtA = st.srtA, ebA = st.ebA, kbA = st.kbA;
   const bufCpA = new Int8Array(8), bufCpB = new Int8Array(8);
   const bufEpA = new Int8Array(12), bufEpB = new Int8Array(12);
   function leafCoords() {
@@ -931,16 +1197,18 @@ function levelSearchStep(st, allowance, capLen) {
   let depth = st.depth;
   let bestLen = Math.min(st.bestLen, st.capLen);
   path.length = L1;
-  let cTw = fTw[depth], cFl = fFl[depth], cSl = fSl[depth], cCp = fCp[depth], cHv = fHv[depth], cPf = fPf[depth];
+  let cTw = fTw[depth], cFl = fFl[depth], cSl = fSl[depth], cCp = fCp[depth], cHv = fHv[depth], cPf = fPf[depth], cE5 = fE5[depth];
   while (true) {
     if (nodes > nodeBudget) break;
     if (fCnt[depth] === -1) {
       // Enter node.
       if (++nodes > nodeBudget) break;
       if (depth === L1) {
-        if (cHv === 0 && L1 + cornerMin[cCp] - 1 < bestLen) {
-          const [h, p1, lcp, lep, lsp, le3, lc3] = leafCoords();
+        const leafBound = cornerMin[cCp] > e5Reach[cE5 * 17] ? cornerMin[cCp] : e5Reach[cE5 * 17];
+        if (cHv === 0 && L1 + leafBound - 1 < bestLen) {
+            const [h, p1, lcp, lep, lsp, le3, lc3] = leafCoords();
           if (L1 + h - 1 < st.minLeafBound) st.minLeafBound = L1 + h - 1;
+          if (L1 + h - 1 <= st.capLen - 2) st.goodLeaves++;
           if (L1 + h - 1 < bestLen) {
             tryPhase2(p1, lcp, lep, lsp, le3, lc3);
             bestLen = Math.min(st.bestLen, st.capLen);
@@ -950,12 +1218,13 @@ function levelSearchStep(st, allowance, capLen) {
         fCnt[depth] = 0; fNext[depth] = 0;
       } else if (cHv > L1 - depth) {
         fCnt[depth] = 0; fNext[depth] = 0;
-      } else if (L1 + cornerReach[cCp * 17 + Math.min(L1 - depth, 16)] - 1 >= bestLen) {
+      } else if (L1 + (cornerReach[cCp * 17 + Math.min(L1 - depth, 16)] > e5Reach[cE5 * 17 + Math.min(L1 - depth, 16)] ? cornerReach[cCp * 17 + Math.min(L1 - depth, 16)] : e5Reach[cE5 * 17 + Math.min(L1 - depth, 16)]) - 1 >= bestLen) {
         fCnt[depth] = 0; fNext[depth] = 0;
       } else {
         const rem = L1 - depth - 1;
-        const twB = cTw * 18, flB = cFl * 18, slB = cSl * 18, cpB = cCp * 18;
-        const ob = obA[depth], tb = tbA[depth], fb = fbA[depth], sb = sbA[depth], hb = hbA[depth], cb = cbA[depth], srt = srtA[depth];
+        const remc = rem < 16 ? rem : 16;
+        const twB = cTw * 18, flB = cFl * 18, slB = cSl * 18, cpB = cCp * 18, e5B = cE5 * 18;
+        const ob = obA[depth], tb = tbA[depth], fb = fbA[depth], sb = sbA[depth], hb = hbA[depth], cb = cbA[depth], srt = srtA[depth], eb = ebA[depth], kb = kbA[depth];
         let cnt = 0;
         const allow = ALLOWED[cPf + 1];
         const allowLen = ALLOWED_LEN[cPf + 1];
@@ -966,17 +1235,36 @@ function levelSearchStep(st, allowance, capLen) {
           if (ts > rem) continue;
           const fs = pruneFlipSlice[nfl * 495 + nsl];
           if (fs > rem) continue;
-          const tf = pruneTwistFlip[ntw * 2048 + nfl];
-          if (tf > rem) continue;
-          const ch = ts > fs ? (ts > tf ? ts : tf) : (fs > tf ? fs : tf);
-          ob[cnt] = m; tb[cnt] = ntw; fb[cnt] = nfl; sb[cnt] = nsl; hb[cnt] = ch; cb[cnt] = cornerMove[cpB + m];
+          let ch = ts > fs ? ts : fs;
+          if (!(rem >= 6 && rem <= EH_APPLY && ch >= rem - 1)) {
+            const tf = pruneTwistFlip[ntw * 2048 + nfl];
+            if (tf > rem) continue;
+            if (tf > ch) ch = tf;
+          }
+          if (rem >= 6 && rem <= EH_APPLY && ch >= rem - 1) {
+            const flB2 = nfl * 16, slB2 = nsl * 16, base2 = twistMinVal[ntw] * 2048;
+            let mask2 = twistMinMask[ntw], ck = Infinity;
+            while (mask2) { const s2 = 31 - Math.clz32(mask2 & -mask2); const kk = (base2 + (flipConj[flB2 + s2] ^ flipCorr[slB2 + s2])) * 495 + sliceConj[slB2 + s2]; if (kk < ck) ck = kk; mask2 &= mask2 - 1; }
+            let ii = (Math.imul(ck, 2654435761) >>> 0) & EH_MASK, ed = 99;
+            while (true) { const kkk = ehKeys[ii]; if (kkk === ck + 1) { ed = ehDist[ii]; break; } if (kkk === 0) break; ii = (ii + 1) & EH_MASK; }
+            if (ed > rem) continue;
+            ch = ed;
+          }
+                    
+          const ncp = cornerMove[cpB + m], ne5 = e5Move[e5B + m];
+          let est = cornerReach[ncp * 17 + remc];
+          if (L1 + est - 1 >= bestLen) continue;
+          { const e5r = e5Reach[ne5 * 17 + remc]; if (e5r > est) est = e5r; }
+          if (L1 + est - 1 >= bestLen) continue;
+          ob[cnt] = m; tb[cnt] = ntw; fb[cnt] = nfl; sb[cnt] = nsl; hb[cnt] = ch; cb[cnt] = ncp; eb[cnt] = ne5;
+          kb[cnt] = est * 32 + ch;
           cnt++;
         }
         for (let i = 0; i < cnt; i++) srt[i] = i;
         for (let i = 1; i < cnt; i++) {
-          const key = srt[i], kv = hb[key];
+          const key = srt[i], kv = kb[key];
           let j = i - 1;
-          while (j >= 0 && hb[srt[j]] > kv) { srt[j + 1] = srt[j]; j--; }
+          while (j >= 0 && kb[srt[j]] > kv) { srt[j + 1] = srt[j]; j--; }
           srt[j + 1] = key;
         }
         fCnt[depth] = cnt; fNext[depth] = 0;
@@ -985,22 +1273,22 @@ function levelSearchStep(st, allowance, capLen) {
         // Backtrack.
         if (depth === 0) { st.done = true; break; }
         depth--;
-        cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth];
+        cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth]; cE5 = fE5[depth];
         continue;
       }
     }
     if (fNext[depth] < fCnt[depth]) {
       const ci = srtA[depth][fNext[depth]++];
       cTw = tbA[depth][ci]; cFl = fbA[depth][ci]; cSl = sbA[depth][ci]; cCp = cbA[depth][ci];
-      cHv = hbA[depth][ci]; cPf = FACE_OF[obA[depth][ci]];
+      cHv = hbA[depth][ci]; cPf = FACE_OF[obA[depth][ci]]; cE5 = ebA[depth][ci];
       fTw[depth + 1] = cTw; fFl[depth + 1] = cFl; fSl[depth + 1] = cSl; fCp[depth + 1] = cCp;
-      fHv[depth + 1] = cHv; fPf[depth + 1] = cPf; fCnt[depth + 1] = -1; fNext[depth + 1] = 0;
+      fHv[depth + 1] = cHv; fPf[depth + 1] = cPf; fE5[depth + 1] = cE5; fCnt[depth + 1] = -1; fNext[depth + 1] = 0;
       path[depth] = obA[depth][ci];
       depth++;
     } else {
       if (depth === 0) { st.done = true; break; }
       depth--;
-      cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth];
+      cTw = fTw[depth]; cFl = fFl[depth]; cSl = fSl[depth]; cCp = fCp[depth]; cHv = fHv[depth]; cPf = fPf[depth]; cE5 = fE5[depth];
     }
   }
   st.depth = depth;
@@ -1010,10 +1298,12 @@ function levelSearchStep(st, allowance, capLen) {
 function moveName(m) { return FACES[faceOf(m)] + ['', '2', "'"][m % 3]; }
 
 // ---------------------------------------------------------------- main
-buildMoveTables();
+buildMoveTables(); buildConjTables();
 buildPruningTables();
 buildPhase2Table();
 buildCornerReach();
+buildEdge5();
+buildExactH1();
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -1041,21 +1331,9 @@ for (const id of readdirSync(I).sort()) {
     // cube always gets a solution from the fallback path.
   }
 }
-// Pass 1: phase-1 lengths up to 12 on every variant. Variants with the
-// shortest basic solutions run first so the length cap tightens early and
-// later variants prune harder.
-for (const r of results.values()) {
-  if (r.best.length === 0) continue;
-  const ordered = r.variants.slice().sort((a, b) => a.sol.length - b.sol.length);
-  for (const v of ordered) {
-    const { mapped } = runVariant(r.cube, v, r.best.length, 12, 320000, 450000);
-    if (mapped && mapped.length < r.best.length) r.best = mapped;
-  }
-}
-// Deep passes: phase-1 lengths 13, 14, 15 in turn, using resumable level
-// searches. Each pass first screens every variant of the hardest cubes with
-// a small allowance, then continues only the variants whose leaf bounds
-// look promising, round-robin, until the pool is spent.
+// Screening stage: resumable searches at phase-1 lengths up to 11 run to
+// completion (cheap) for every variant. Deep stages continue these same
+// searches instead of re-exploring.
 function stepVariant(r, v, L1, allowance) {
   if (!v.ls) v.ls = {};
   let st = v.ls[L1];
@@ -1063,49 +1341,73 @@ function stepVariant(r, v, L1, allowance) {
   if (st.done) return 0;
   const beforeLen = st.bestLen;
   const spent = levelSearchStep(st, allowance, r.best.length);
+  st.spent += spent;
   v.sol = st.best;
   if (st.minLeafBound < v.minLeafBound) v.minLeafBound = st.minLeafBound;
   if (st.bestLen < beforeLen) {
     const mapped = mapBackVariant(r.cube, v);
-    if (mapped && mapped.length < r.best.length) r.best = mapped;
+    if (mapped) {
+      v.mappedLen = mapped.length;
+      if (mapped.length < r.best.length) r.best = mapped;
+    }
   }
   return spent;
 }
-const AXIS_RANK = [1, 2, 0]; // tie-break order: axis 2, then 0, then 1
-function deepPass(L1, poolTotal, minBest, stageCaps) {
-  let pool = poolTotal;
-  const cubeBound = (r) => Math.min(...r.variants.map((v) => (v.ls && v.ls[L1 - 1] ? v.ls[L1 - 1].minLeafBound : v.minLeafBound)));
-  const cubes = [...results.values()].filter((r) => r.best.length >= minBest).sort((a, b) => (b.best.length - a.best.length) || (cubeBound(a) - cubeBound(b)));
-  for (const r of cubes) {
-    if (pool <= 0) break;
+function h1Start(v) {
+  if (v.h1s === undefined) v.h1s = h1(twistOf(v.vcube), flipOf(v.vcube), sliceOf(v.vcube));
+  return v.h1s;
+}
+for (const r of results.values()) {
+  if (r.best.length === 0) continue;
+  const ordered = r.variants.slice().sort((a, b) => a.sol.length - b.sol.length);
+  for (const v of ordered) {
+    for (let L1 = Math.max(7, h1Start(v)); L1 <= 11; L1++) stepVariant(r, v, L1, 1200000);
+  }
+}
+// Deep stages: round-robin slices over (cube, variant, phase-1 length)
+// tasks, re-sorted every round by cube hardness, then the task's best
+// leaf bound so far. Lengths 12 and 13 run first; length 14 and 15
+// follow for cubes still hard. Completed searches drop out.
+function allTasks(levels, minBest) {
+  const tasks = [];
+  for (const r of results.values()) {
     if (r.best.length < minBest) continue;
-    const ordered = r.variants.slice().sort((a, b) => {
-      const ka = (a.ls && a.ls[L1 - 1] ? a.ls[L1 - 1].minLeafBound : a.minLeafBound);
-      const kb = (b.ls && b.ls[L1 - 1] ? b.ls[L1 - 1].minLeafBound : b.minLeafBound);
-      return (a.sol.length - b.sol.length) || (AXIS_RANK[a.axis] - AXIS_RANK[b.axis]) || (a.inv - b.inv) || (ka - kb);
-    });
-    const cum = new Map();
-    let improved = false;
-    for (const cap of stageCaps) {
-      if (improved || pool <= 0) break;
-      for (const v of ordered) {
-        if (pool <= 0) break;
-        const used = cum.get(v) ?? 0;
-        if (used >= cap) continue;
-        const st = v.ls && v.ls[L1];
-        if (st && st.done) continue;
-        const before = r.best.length;
-        const spent = stepVariant(r, v, L1, Math.min(pool, cap - used));
-        pool -= spent;
-        cum.set(v, used + spent);
-        if (r.best.length < before) { improved = true; break; }
+    for (const v of r.variants) {
+      for (const L1 of levels) {
+        if (L1 >= Math.max(9, h1Start(v))) tasks.push({ r, v, L1 });
       }
     }
   }
+  return tasks;
 }
-deepPass(13, POOL13, 18, [2500000, 9000000]);
-deepPass(14, POOL14, 19, [4000000]);
-deepPass(15, POOL15, 19, [5000000]);
+function taskKey(t) {
+  const st = t.v.ls && t.v.ls[t.L1];
+  return [-(t.r.best.length), st ? st.minLeafBound : 999, t.L1];
+}
+function runExploit(tasks, pool, slice) {
+  let progress = true;
+  while (pool > 0 && progress) {
+    progress = false;
+    tasks.sort((a, b) => {
+      const ka = taskKey(a), kb = taskKey(b);
+      return (ka[0] - kb[0]) || (ka[1] - kb[1]) || (ka[2] - kb[2]);
+    });
+    for (const t of tasks) {
+      if (pool <= 0) break;
+      const { r, v, L1 } = t;
+      if (L1 > r.best.length) continue;
+      if (v.ls && v.ls[L1] && v.ls[L1].done) continue;
+      const spent = stepVariant(r, v, L1, Math.min(slice, pool));
+      if (spent > 0) { pool -= spent; progress = true; }
+    }
+  }
+  return pool;
+}
+let poolLeft = runExploit(allTasks([12, 13], 16), POOL_B, 1000000);
+poolLeft = runExploit(allTasks([13, 14], 17), POOL_C + poolLeft, 1000000);
+poolLeft = runExploit(allTasks([14, 15], 18), POOL_D + poolLeft, 1000000);
+poolLeft = runExploit(allTasks([14], 19), POOL_F + poolLeft, 2000000);
+runExploit(allTasks([15, 16], 19), POOL_E + poolLeft, 1000000);
 for (const id of readdirSync(I).sort()) {
   const r = results.get(id);
   let text = '';
