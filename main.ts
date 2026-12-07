@@ -1090,11 +1090,11 @@ function rotateString(s, rotation) {
   for (let i = 0; i < 54; i++) out[rotation.perm[i]] = FACES[rotation.colorMap[FACES.indexOf(s[i])]];
   return out.join('');
 }
-const POOL_B = 13500000;
+const POOL_B = 13000000;
 const POOL_C = 5000000;
-const POOL_E = 3500000;
-const POOL_D = 4500000;
-const POOL_L15P = 3000000;
+const POOL_E = 3000000;
+const POOL_D = 4000000;
+const POOL_L15P = 2500000;
 const POOL_F = 500000;
 const POOL_G = 0;
 
